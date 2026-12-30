@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="brand/lockups/b-lockup-mono-22d3ee.svg" alt="Kino Logo" width="280" />
+</p>
+
 # Kino — Universal Ad-Free Android Video Player
 
 > **Made By [Reikuro404](https://github.com/reikuro404)**

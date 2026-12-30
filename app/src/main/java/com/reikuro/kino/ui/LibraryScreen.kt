@@ -27,6 +27,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
 import com.reikuro.kino.data.KinoSettings
+import com.reikuro.kino.download.VideoDownloadManager
 import com.reikuro.kino.library.VideoFolder
 import com.reikuro.kino.library.VideoItem
 import java.util.Locale
@@ -41,13 +42,14 @@ fun LibraryScreen(
     scanning: Boolean,
     hasPermission: Boolean,
     settings: KinoSettings,
+    downloadManager: VideoDownloadManager,
     onRequestPermission: () -> Unit,
     onRefresh: () -> Unit,
     onPlayVideo: (VideoItem) -> Unit,
     onPlayStream: (uri: String, title: String, headers: Map<String, String>) -> Unit,
     onUpdateSettings: ((KinoSettings) -> KinoSettings) -> Unit,
 ) {
-    var tab by remember { mutableIntStateOf(0) } // 0 = Folders, 1 = All Videos
+    var tab by remember { mutableIntStateOf(0) } // 0 = Folders, 1 = All Videos, 2 = Download
     var selectedFolder by remember { mutableStateOf<VideoFolder?>(null) }
     var search by remember { mutableStateOf("") }
     var sortBy by remember { mutableStateOf(SortBy.DATE) }
@@ -166,11 +168,19 @@ fun LibraryScreen(
                     contentColor = Color(0xFF22D3EE),
                 ) {
                     Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Folders (${folders.size})") })
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("All Videos (${videos.size})") })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("All (${videos.size})") })
+                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Download") })
                 }
             }
 
-            if (!hasPermission) {
+            if (tab == 2 && selectedFolder == null) {
+                DownloadScreen(
+                    settings = settings,
+                    downloadManager = downloadManager,
+                    onPreviewStream = onPlayStream,
+                    onPlayLocalUri = { uri, title -> onPlayStream(uri, title, emptyMap()) },
+                )
+            } else if (!hasPermission) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
                         Icon(Icons.Default.VideoLibrary, null, tint = Color(0xFF22D3EE), modifier = Modifier.size(56.dp))

@@ -1,0 +1,12 @@
+<svg fill="#22d3ee" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 256" width="760" height="256"><title>Kino</title>
+  <!-- Concept B Lockup -->
+  <path fill="#22d3ee" fill-rule="evenodd" d="
+    M56 28 H200 A28 28 0 0 1 228 56 V200 A28 28 0 0 1 200 228 H56 A28 28 0 0 1 28 200 V56 A28 28 0 0 1 56 28 Z
+    M82 72 L179 128 L82 184 V152 L124 128 L82 104 Z
+    M146 72 L202 128 L146 184 H126 L182 128 L126 72 Z
+  " />
+  <path fill="#22d3ee" d="M276 76 H302 V180 H276 Z M308 128 L360 76 H390 L338 128 L390 180 H360 Z" />
+  <path fill="#22d3ee" d="M416 76 H442 V180 H416 Z" />
+  <path fill="#22d3ee" d="M472 76 H498 L544 142 V76 H570 V180 H544 L498 114 V180 H472 Z" />
+  <path fill="#22d3ee" fill-rule="evenodd" d="M648 74 A54 54 0 1 1 647.9 74 Z M648 100 A28 28 0 1 0 648.1 100 Z" />
+</svg>
