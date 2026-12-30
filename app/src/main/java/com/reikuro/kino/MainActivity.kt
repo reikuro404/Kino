@@ -29,7 +29,6 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.reikuro.kino.data.SettingsStore
-import com.reikuro.kino.download.VideoDownloadManager
 import com.reikuro.kino.library.MediaRepository
 import com.reikuro.kino.library.VideoFolder
 import com.reikuro.kino.library.VideoItem
@@ -43,7 +42,6 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private lateinit var settingsStore: SettingsStore
     private lateinit var repo: MediaRepository
-    private lateinit var downloadManager: VideoDownloadManager
     private val effects = AudioEffectsManager()
     private var player: ExoPlayer? = null
 
@@ -80,7 +78,6 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         settingsStore = SettingsStore(this)
         repo = MediaRepository(this)
-        downloadManager = VideoDownloadManager(this) { scanLibrary() }
         hasPermission = checkStoragePermission()
         if (hasPermission) scanLibrary()
         handleIntent(intent)
@@ -117,8 +114,6 @@ class MainActivity : ComponentActivity() {
                         scanning = scanning,
                         hasPermission = hasPermission,
                         settings = settings,
-                        downloadManager = downloadManager,
-                        appScope = lifecycleScope,
                         onRequestPermission = { requestStoragePermission() },
                         onRefresh = { scanLibrary() },
                         onPlayVideo = { v -> playUri(v.uri.toString(), v.title, emptyMap()) },

@@ -36,10 +36,10 @@ private val KINO_STEPS = listOf(
         body = "Browse local videos grouped by folder. Powered by Media3 + Jellyfin FFmpeg to play MKV, AVI, FLV, WebM, HEVC, AV1, AC3, DTS, and ASS/SRT subtitles.",
     ),
     KinoTutorialStep(
-        tabIndex = 2,
-        icon = Icons.Default.Download,
-        title = "YouTube Multi-Quality, Audio & Channels",
-        body = "Live search YouTube, tap any video to preview, tap ↓ for 1080p/720p/360p or Audio Only (M4A), hold to multi-select, or tap a channel name to browse its catalog.",
+        tabIndex = 1,
+        icon = Icons.Default.Movie,
+        title = "Rename, Delete, Share & Multi-Select",
+        body = "Tap ⋮ on any video to rename, delete, share, or inspect resolution & file info. Long-press any video to multi-select and batch share or delete.",
     ),
     KinoTutorialStep(
         tabIndex = null,

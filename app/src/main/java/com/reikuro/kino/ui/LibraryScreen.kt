@@ -32,7 +32,6 @@ import coil.decode.VideoFrameDecoder
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
 import com.reikuro.kino.data.KinoSettings
-import com.reikuro.kino.download.VideoDownloadManager
 import com.reikuro.kino.library.VideoFolder
 import com.reikuro.kino.library.VideoItem
 import kotlinx.coroutines.CoroutineScope
@@ -48,8 +47,6 @@ fun LibraryScreen(
     scanning: Boolean,
     hasPermission: Boolean,
     settings: KinoSettings,
-    downloadManager: VideoDownloadManager,
-    appScope: CoroutineScope,
     onRequestPermission: () -> Unit,
     onRefresh: () -> Unit,
     onPlayVideo: (VideoItem) -> Unit,
@@ -186,39 +183,17 @@ fun LibraryScreen(
             )
 
             if (selectedFolder == null) {
-                val dlJobs by downloadManager.jobs.collectAsState()
-                val activeDlCount = dlJobs.count { it.status == com.reikuro.kino.download.DlStatus.DOWNLOADING || it.status == com.reikuro.kino.download.DlStatus.QUEUED }
                 TabRow(
                     selectedTabIndex = tab,
                     containerColor = Color(0xFF0A0A0F),
                     contentColor = Color(0xFF22D3EE),
                 ) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Folders", maxLines = 1) })
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("All", maxLines = 1) })
-                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Search", maxLines = 1) })
-                    Tab(
-                        selected = tab == 3,
-                        onClick = { tab = 3 },
-                        text = { Text(if (activeDlCount > 0) "Queue ($activeDlCount)" else "Queue", maxLines = 1) }
-                    )
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Folders (${folders.size})", maxLines = 1) })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("All (${videos.size})", maxLines = 1) })
                 }
             }
 
-            if (tab == 2 && selectedFolder == null) {
-                DownloadScreen(
-                    settings = settings,
-                    downloadManager = downloadManager,
-                    appScope = appScope,
-                    onPreviewStream = onPlayStream,
-                    onPlayLocalUri = { uri, title -> onPlayStream(uri, title, emptyMap()) },
-                )
-            } else if (tab == 3 && selectedFolder == null) {
-                DownloadsQueueScreen(
-                    settings = settings,
-                    downloadManager = downloadManager,
-                    onPlayLocalUri = { uri, title -> onPlayStream(uri, title, emptyMap()) },
-                )
-            } else if (!hasPermission) {
+            if (!hasPermission) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
                         Icon(Icons.Default.VideoLibrary, null, tint = Color(0xFF22D3EE), modifier = Modifier.size(56.dp))
