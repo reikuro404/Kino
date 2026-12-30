@@ -30,6 +30,7 @@ import com.reikuro.kino.data.KinoSettings
 import com.reikuro.kino.download.VideoDownloadManager
 import com.reikuro.kino.library.VideoFolder
 import com.reikuro.kino.library.VideoItem
+import kotlinx.coroutines.CoroutineScope
 import java.util.Locale
 
 enum class SortBy { DATE, NAME, SIZE, DURATION }
@@ -43,6 +44,7 @@ fun LibraryScreen(
     hasPermission: Boolean,
     settings: KinoSettings,
     downloadManager: VideoDownloadManager,
+    appScope: CoroutineScope,
     onRequestPermission: () -> Unit,
     onRefresh: () -> Unit,
     onPlayVideo: (VideoItem) -> Unit,
@@ -177,6 +179,7 @@ fun LibraryScreen(
                 DownloadScreen(
                     settings = settings,
                     downloadManager = downloadManager,
+                    appScope = appScope,
                     onPreviewStream = onPlayStream,
                     onPlayLocalUri = { uri, title -> onPlayStream(uri, title, emptyMap()) },
                 )

@@ -33,10 +33,12 @@ data class VideoDownloadJob(
     val key: String,
     val video: YtVideo,
     val qualityLabel: String,
+    val isAudioOnly: Boolean = false,
     val status: DlStatus = DlStatus.QUEUED,
     val progress: Float = 0f,
     val error: String? = null,
     val savedUri: Uri? = null,
+    val format: YtFormat? = null,
 )
 
 class VideoDownloadManager(
@@ -44,7 +46,7 @@ class VideoDownloadManager(
     private val onLibraryUpdated: () -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val semaphore = Semaphore(3) // 3 concurrent video downloads
+    private val semaphore = Semaphore(3) // 3 concurrent downloads
     private val _jobs = MutableStateFlow<List<VideoDownloadJob>>(emptyList())
     val jobs: StateFlow<List<VideoDownloadJob>> = _jobs.asStateFlow()
 
@@ -53,13 +55,64 @@ class VideoDownloadManager(
         val existing = _jobs.value.find { it.key == key && it.status != DlStatus.ERROR }
         if (existing != null) return
 
-        val job = VideoDownloadJob(key = key, video = video, qualityLabel = format.qualityLabel)
+        val job = VideoDownloadJob(
+            key = key,
+            video = video,
+            qualityLabel = format.qualityLabel,
+            isAudioOnly = format.isAudioOnly,
+            format = format,
+        )
         _jobs.value = listOf(job) + _jobs.value.filterNot { it.key == key }
 
         scope.launch {
             semaphore.withPermit {
                 runJob(job, format, settings)
             }
+        }
+    }
+
+    fun enqueueBatch(videos: List<YtVideo>, preferAudio: Boolean, preferredHeight: Int, settings: KinoSettings) {
+        videos.forEach { video ->
+            val key = "${video.id}:${if (preferAudio) "Audio" else "${preferredHeight}p"}"
+            if (_jobs.value.any { it.key == key && it.status != DlStatus.ERROR }) return@forEach
+            val job = VideoDownloadJob(
+                key = key,
+                video = video,
+                qualityLabel = if (preferAudio) "Audio M4A" else "${preferredHeight}p",
+                isAudioOnly = preferAudio,
+            )
+            _jobs.value = listOf(job) + _jobs.value.filterNot { it.key == key }
+            scope.launch {
+                semaphore.withPermit {
+                    try {
+                        val formats = YouTubeClient.getFormats(video.id)
+                        val picked = if (preferAudio) {
+                            formats.firstOrNull { it.isAudioOnly }
+                        } else {
+                            formats.filter { !it.isAudioOnly }.minByOrNull {
+                                val h = it.qualityLabel.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 360
+                                kotlin.math.abs(h - preferredHeight)
+                            } ?: formats.firstOrNull()
+                        } ?: error("No matching format")
+                        patch(job.key) { it.copy(qualityLabel = picked.qualityLabel, format = picked) }
+                        runJob(job.copy(qualityLabel = picked.qualityLabel), picked, settings)
+                    } catch (e: Throwable) {
+                        patch(job.key) { it.copy(status = DlStatus.ERROR, error = e.message?.take(160) ?: "Failed") }
+                    }
+                }
+            }
+        }
+    }
+
+    fun retry(job: VideoDownloadJob, settings: KinoSettings) {
+        val fmt = job.format
+        if (fmt != null) {
+            _jobs.value = _jobs.value.filterNot { it.key == job.key }
+            enqueue(job.video, fmt, settings)
+        } else {
+            _jobs.value = _jobs.value.filterNot { it.key == job.key }
+            val h = job.qualityLabel.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 720
+            enqueueBatch(listOf(job.video), job.isAudioOnly, h, settings)
         }
     }
 
@@ -73,13 +126,14 @@ class VideoDownloadManager(
 
     private fun runJob(job: VideoDownloadJob, format: YtFormat, settings: KinoSettings) {
         val cacheDir = File(context.cacheDir, "kino-dl").apply { mkdirs() }
-        val videoTmp = File(cacheDir, "${job.video.id}_${format.itag}_v.mp4")
+        val ext = if (format.isAudioOnly) "m4a" else "mp4"
+        val videoTmp = File(cacheDir, "${job.video.id}_${format.itag}_v.$ext")
         val audioTmp = File(cacheDir, "${job.video.id}_${format.itag}_a.m4a")
         val muxedTmp = File(cacheDir, "${job.video.id}_${format.itag}_out.mp4")
 
         try {
             val client = DataSourceFactoryProvider.buildOkHttp(settings.torEnabled, settings.torHost, settings.torPort)
-            patch(job.key) { it.copy(status = DlStatus.DOWNLOADING, progress = 0f) }
+            patch(job.key) { it.copy(status = DlStatus.DOWNLOADING, progress = 0f, error = null) }
 
             downloadFile(client, format.videoUrl, format.userAgent, format.contentLength, videoTmp) { p ->
                 val weight = if (format.audioUrl != null) 0.8f else 1.0f
@@ -98,7 +152,11 @@ class VideoDownloadManager(
             }
 
             patch(job.key) { it.copy(status = DlStatus.SAVING, progress = 0.99f) }
-            val savedUri = saveToGallery(finalFile, "${sanitize(job.video.title)} [${format.qualityLabel}].mp4")
+            val savedUri = if (format.isAudioOnly) {
+                saveAudioToLibrary(finalFile, "${sanitize(job.video.title)}.m4a")
+            } else {
+                saveVideoToGallery(finalFile, "${sanitize(job.video.title)} [${format.qualityLabel}].mp4")
+            }
             patch(job.key) { it.copy(status = DlStatus.DONE, progress = 1f, savedUri = savedUri) }
             onLibraryUpdated()
         } catch (e: Throwable) {
@@ -121,7 +179,8 @@ class VideoDownloadManager(
         dest.delete()
         val chunkSize = 2L * 1024 * 1024
         val total = if (knownSize > 0) knownSize else clenFromUrl(url)
-        if (total > chunkSize) {
+        // Always fetch googlevideo URLs with &range=a-b (plain whole-file GET returns HTTP 403)
+        if (total > 0) {
             val sep = if (url.contains("?")) "&" else "?"
             var offset = 0L
             FileOutputStream(dest).use { out ->
@@ -212,7 +271,7 @@ class VideoDownloadManager(
         }
     }
 
-    private fun saveToGallery(file: File, fileName: String): Uri {
+    private fun saveVideoToGallery(file: File, fileName: String): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -222,13 +281,31 @@ class VideoDownloadManager(
             }
         }
         val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: error("Could not create MediaStore entry")
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-            file.inputStream().use { it.copyTo(out) }
-        }
+            ?: error("Could not create MediaStore video entry")
+        context.contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             values.clear()
             values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            context.contentResolver.update(uri, values, null, null)
+        }
+        return uri
+    }
+
+    private fun saveAudioToLibrary(file: File, fileName: String): Uri {
+        val values = ContentValues().apply {
+            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Kino")
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = context.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Could not create MediaStore audio entry")
+        context.contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.clear()
+            values.put(MediaStore.Audio.Media.IS_PENDING, 0)
             context.contentResolver.update(uri, values, null, null)
         }
         return uri
@@ -238,5 +315,5 @@ class VideoDownloadManager(
         Regex("[?&]clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
 
     private fun sanitize(name: String): String =
-        name.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "").replace(Regex("\\s+"), " ").trim().take(80).ifBlank { "KinoVideo" }
+        name.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "").replace(Regex("\\s+"), " ").trim().take(80).ifBlank { "KinoMedia" }
 }

@@ -14,8 +14,9 @@ data class YtVideo(
     val id: String,
     val title: String,
     val channel: String,
-    val durationText: String,
-    val thumbnail: String,
+    val channelId: String = "",
+    val durationText: String = "",
+    val thumbnail: String = "",
 )
 
 data class YtFormat(
@@ -23,11 +24,12 @@ data class YtFormat(
     val qualityLabel: String,
     val mimeType: String,
     val videoUrl: String,
-    val audioUrl: String?, // non-null for adaptive 1080p/720p/480p that need MediaMuxer
+    val audioUrl: String?,
     val audioUserAgent: String?,
     val userAgent: String,
     val contentLength: Long,
     val isMuxed: Boolean,
+    val isAudioOnly: Boolean = false,
 )
 
 object YouTubeClient {
@@ -45,7 +47,13 @@ object YouTubeClient {
         val extra: JSONObject = JSONObject(),
     )
 
+    // VISIONOS gives plain googlevideo URLs that download full files in byte ranges without PO tokens.
     private val CLIENTS = listOf(
+        ClientProfile(
+            name = "VISIONOS",
+            version = "0.1",
+            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        ),
         ClientProfile(
             name = "ANDROID_VR",
             version = "1.65.10",
@@ -81,26 +89,83 @@ object YouTubeClient {
             if (!resp.isSuccessful) error("YouTube search failed (${resp.code})")
             val root = JSONObject(resp.body?.string() ?: "{}")
             val out = mutableListOf<YtVideo>()
-            collectVideos(root, out)
-            out.distinctBy { it.id }.take(25)
+            collectVideos(root, out, fallbackChannel = "", fallbackChannelId = "")
+            out.distinctBy { it.id }.take(30)
         }
     }
 
-    private fun collectVideos(node: Any?, out: MutableList<YtVideo>) {
+    suspend fun getChannelVideos(channelId: String, channelNameHint: String = ""): Pair<String, List<YtVideo>> = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("context", JSONObject().put("client", JSONObject().put("clientName", "WEB").put("clientVersion", "2.20250101.00.00")))
+            put("browseId", channelId)
+            put("params", "EgZ2aWRlb3PyBgQKAjoA") // Videos tab
+        }
+        val req = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Channel load failed (${resp.code})")
+            val root = JSONObject(resp.body?.string() ?: "{}")
+            val title = root.optJSONObject("metadata")
+                ?.optJSONObject("channelMetadataRenderer")
+                ?.optString("title")
+                ?.takeIf { it.isNotBlank() }
+                ?: channelNameHint.ifBlank { "Channel" }
+            val out = mutableListOf<YtVideo>()
+            collectVideos(root, out, fallbackChannel = title, fallbackChannelId = channelId)
+            title to out.distinctBy { it.id }.take(40)
+        }
+    }
+
+    suspend fun getPlaylistVideos(playlistId: String): Pair<String, List<YtVideo>> = withContext(Dispatchers.IO) {
+        val browseId = if (playlistId.startsWith("VL")) playlistId else "VL$playlistId"
+        val payload = JSONObject().apply {
+            put("context", JSONObject().put("client", JSONObject().put("clientName", "WEB").put("clientVersion", "2.20250101.00.00")))
+            put("browseId", browseId)
+        }
+        val req = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Playlist load failed (${resp.code})")
+            val root = JSONObject(resp.body?.string() ?: "{}")
+            val title = root.optJSONObject("metadata")
+                ?.optJSONObject("playlistMetadataRenderer")
+                ?.optString("title")
+                ?.takeIf { it.isNotBlank() }
+                ?: "YouTube Playlist"
+            val out = mutableListOf<YtVideo>()
+            collectVideos(root, out, fallbackChannel = "", fallbackChannelId = "")
+            title to out.distinctBy { it.id }.take(60)
+        }
+    }
+
+    private fun collectVideos(node: Any?, out: MutableList<YtVideo>, fallbackChannel: String, fallbackChannelId: String) {
         when (node) {
             is JSONObject -> {
-                if (node.has("videoRenderer")) {
-                    val vr = node.getJSONObject("videoRenderer")
-                    val id = vr.optString("videoId")
+                val renderer = node.optJSONObject("videoRenderer")
+                    ?: node.optJSONObject("gridVideoRenderer")
+                    ?: node.optJSONObject("playlistVideoRenderer")
+                if (renderer != null) {
+                    val id = renderer.optString("videoId")
                     if (id.isNotBlank()) {
-                        val title = extractText(vr.optJSONObject("title"))
-                        val channel = extractText(vr.optJSONObject("ownerText"))
-                        val dur = extractText(vr.optJSONObject("lengthText"))
+                        val title = extractText(renderer.optJSONObject("title"))
+                        val ownerObj = renderer.optJSONObject("ownerText") ?: renderer.optJSONObject("shortBylineText")
+                        val channel = extractText(ownerObj).ifBlank { fallbackChannel.ifBlank { "YouTube" } }
+                        val channelId = extractBrowseId(ownerObj).ifBlank { fallbackChannelId }
+                        val dur = extractText(renderer.optJSONObject("lengthText"))
                         if (title.isNotBlank()) {
                             out += YtVideo(
                                 id = id,
                                 title = title,
-                                channel = channel.ifBlank { "YouTube" },
+                                channel = channel,
+                                channelId = channelId,
                                 durationText = dur,
                                 thumbnail = "https://i.ytimg.com/vi/$id/hqdefault.jpg",
                             )
@@ -109,15 +174,24 @@ object YouTubeClient {
                 }
                 val keys = node.keys()
                 while (keys.hasNext()) {
-                    collectVideos(node.opt(keys.next()), out)
+                    collectVideos(node.opt(keys.next()), out, fallbackChannel, fallbackChannelId)
                 }
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
-                    collectVideos(node.opt(i), out)
+                    collectVideos(node.opt(i), out, fallbackChannel, fallbackChannelId)
                 }
             }
         }
+    }
+
+    private fun extractBrowseId(obj: JSONObject?): String {
+        val runs = obj?.optJSONArray("runs") ?: return ""
+        return runs.optJSONObject(0)
+            ?.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("browseEndpoint")
+            ?.optString("browseId")
+            ?: ""
     }
 
     private fun extractText(obj: JSONObject?): String {
@@ -179,29 +253,39 @@ object YouTubeClient {
             val muxedArr = sd.optJSONArray("formats") ?: JSONArray()
             val adaptiveArr = sd.optJSONArray("adaptiveFormats") ?: JSONArray()
 
-            // Pick best M4A audio stream for adaptive video formats
-            var bestAudioUrl: String? = null
-            var bestAudioBitrate = -1
+            // Collect audio-only M4A formats
+            val audioList = mutableListOf<Pair<Int, YtFormat>>()
             for (i in 0 until adaptiveArr.length()) {
                 val f = adaptiveArr.optJSONObject(i) ?: continue
                 val mime = f.optString("mimeType")
                 val url = f.optString("url")
                 if (url.isNotBlank() && mime.startsWith("audio/mp4")) {
                     val br = f.optInt("bitrate", 0)
-                    if (br > bestAudioBitrate) {
-                        bestAudioBitrate = br
-                        bestAudioUrl = url
-                    }
+                    val kbps = (br / 1000).coerceAtLeast(64)
+                    audioList += br to YtFormat(
+                        itag = f.optInt("itag"),
+                        qualityLabel = "Audio ${kbps}kbps",
+                        mimeType = mime,
+                        videoUrl = url,
+                        audioUrl = null,
+                        audioUserAgent = null,
+                        userAgent = profile.userAgent,
+                        contentLength = f.optString("contentLength", "0").toLongOrNull() ?: 0L,
+                        isMuxed = true,
+                        isAudioOnly = true,
+                    )
                 }
             }
+            val sortedAudio = audioList.sortedByDescending { it.first }.map { it.second }
+            val bestAudio = sortedAudio.firstOrNull()
 
-            val result = mutableListOf<YtFormat>()
+            val videoList = mutableListOf<YtFormat>()
             for (i in 0 until muxedArr.length()) {
                 val f = muxedArr.optJSONObject(i) ?: continue
                 val url = f.optString("url")
                 if (url.isBlank()) continue
                 val label = f.optString("qualityLabel").ifBlank { "${f.optInt("height", 360)}p" }
-                result += YtFormat(
+                videoList += YtFormat(
                     itag = f.optInt("itag"),
                     qualityLabel = label,
                     mimeType = f.optString("mimeType", "video/mp4"),
@@ -214,8 +298,8 @@ object YouTubeClient {
                 )
             }
 
-            if (bestAudioUrl != null) {
-                val seenLabels = result.map { it.qualityLabel }.toMutableSet()
+            if (bestAudio != null) {
+                val seenLabels = videoList.map { it.qualityLabel }.toMutableSet()
                 for (i in 0 until adaptiveArr.length()) {
                     val f = adaptiveArr.optJSONObject(i) ?: continue
                     val url = f.optString("url")
@@ -223,13 +307,13 @@ object YouTubeClient {
                     if (url.isBlank() || !mime.startsWith("video/mp4")) continue
                     val label = f.optString("qualityLabel").ifBlank { "${f.optInt("height", 0)}p" }
                     if (label == "0p" || !seenLabels.add(label)) continue
-                    result += YtFormat(
+                    videoList += YtFormat(
                         itag = f.optInt("itag"),
                         qualityLabel = label,
                         mimeType = mime,
                         videoUrl = url,
-                        audioUrl = bestAudioUrl,
-                        audioUserAgent = profile.userAgent,
+                        audioUrl = bestAudio.videoUrl,
+                        audioUserAgent = bestAudio.userAgent,
                         userAgent = profile.userAgent,
                         contentLength = f.optString("contentLength", "0").toLongOrNull() ?: 0L,
                         isMuxed = false,
@@ -237,9 +321,10 @@ object YouTubeClient {
                 }
             }
 
-            return result.sortedByDescending {
+            val sortedVideos = videoList.sortedByDescending {
                 it.qualityLabel.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 0
             }
+            return sortedVideos + sortedAudio.take(2)
         }
     }
 }

@@ -97,6 +97,7 @@ class MainActivity : ComponentActivity() {
                         hasPermission = hasPermission,
                         settings = settings,
                         downloadManager = downloadManager,
+                        appScope = lifecycleScope,
                         onRequestPermission = { requestStoragePermission() },
                         onRefresh = { scanLibrary() },
                         onPlayVideo = { v -> playUri(v.uri.toString(), v.title, emptyMap()) },
