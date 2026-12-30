@@ -135,15 +135,23 @@ class VideoDownloadManager(
             val client = DataSourceFactoryProvider.buildOkHttp(settings.torEnabled, settings.torHost, settings.torPort)
             patch(job.key) { it.copy(status = DlStatus.DOWNLOADING, progress = 0f, error = null) }
 
-            downloadFile(client, format.videoUrl, format.userAgent, format.contentLength, videoTmp) { p ->
-                val weight = if (format.audioUrl != null) 0.8f else 1.0f
-                patch(job.key) { it.copy(progress = p * weight) }
+            val targetHeight = format.qualityLabel.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 720
+            var activeFormat = format
+
+            try {
+                downloadBoth(job, activeFormat, client, videoTmp, audioTmp)
+            } catch (primaryErr: Throwable) {
+                // If direct YouTube URL returned 403, fall back to Invidious (?local=true) / Piped mirrors
+                val mirrorFmt = fetchMirrorFormat(client, job.video.id, activeFormat.isAudioOnly, targetHeight)
+                if (mirrorFmt != null) {
+                    activeFormat = mirrorFmt
+                    downloadBoth(job, activeFormat, client, videoTmp, audioTmp)
+                } else {
+                    throw primaryErr
+                }
             }
 
-            val finalFile: File = if (format.audioUrl != null) {
-                downloadFile(client, format.audioUrl, format.audioUserAgent ?: format.userAgent, 0L, audioTmp) { p ->
-                    patch(job.key) { it.copy(progress = 0.8f + p * 0.15f) }
-                }
+            val finalFile: File = if (activeFormat.audioUrl != null) {
                 patch(job.key) { it.copy(status = DlStatus.MUXING, progress = 0.96f) }
                 muxMp4(videoTmp, audioTmp, muxedTmp)
                 muxedTmp
@@ -152,10 +160,10 @@ class VideoDownloadManager(
             }
 
             patch(job.key) { it.copy(status = DlStatus.SAVING, progress = 0.99f) }
-            val savedUri = if (format.isAudioOnly) {
+            val savedUri = if (activeFormat.isAudioOnly) {
                 saveAudioToLibrary(finalFile, "${sanitize(job.video.title)}.m4a")
             } else {
-                saveVideoToGallery(finalFile, "${sanitize(job.video.title)} [${format.qualityLabel}].mp4")
+                saveVideoToGallery(finalFile, "${sanitize(job.video.title)} [${activeFormat.qualityLabel}].mp4")
             }
             patch(job.key) { it.copy(status = DlStatus.DONE, progress = 1f, savedUri = savedUri) }
             onLibraryUpdated()
@@ -166,6 +174,93 @@ class VideoDownloadManager(
             audioTmp.delete()
             muxedTmp.delete()
         }
+    }
+
+    private fun downloadBoth(job: VideoDownloadJob, format: YtFormat, client: OkHttpClient, videoTmp: File, audioTmp: File) {
+        downloadFile(client, format.videoUrl, format.userAgent, format.contentLength, videoTmp) { p ->
+            val weight = if (format.audioUrl != null) 0.8f else 1.0f
+            patch(job.key) { it.copy(progress = p * weight) }
+        }
+        if (format.audioUrl != null) {
+            downloadFile(client, format.audioUrl, format.audioUserAgent ?: format.userAgent, 0L, audioTmp) { p ->
+                patch(job.key) { it.copy(progress = 0.8f + p * 0.15f) }
+            }
+        }
+    }
+
+    private fun fetchMirrorFormat(client: OkHttpClient, videoId: String, audioOnly: Boolean, targetHeight: Int): YtFormat? {
+        val invidious = listOf(
+            "https://inv.nadeko.net",
+            "https://invidious.nerdvpn.de",
+            "https://yewtu.be",
+            "https://invidious.f5.si",
+            "https://invidious.tiekoetter.com",
+            "https://iv.melmac.space",
+        ).shuffled()
+
+        for (base in invidious) {
+            try {
+                val req = Request.Builder().url("$base/api/v1/videos/$videoId?local=true").build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val root = org.json.JSONObject(resp.body?.string() ?: "{}")
+                    val adaptive = root.optJSONArray("adaptiveFormats") ?: org.json.JSONArray()
+                    val muxed = root.optJSONArray("formatStreams") ?: org.json.JSONArray()
+
+                    var bestAudioUrl: String? = null
+                    var bestAudioBr = -1
+                    for (i in 0 until adaptive.length()) {
+                        val f = adaptive.optJSONObject(i) ?: continue
+                        val t = f.optString("type")
+                        val u = f.optString("url")
+                        if (u.isNotBlank() && t.startsWith("audio/mp4")) {
+                            val br = f.optString("bitrate", "0").toIntOrNull() ?: 0
+                            if (br > bestAudioBr) {
+                                bestAudioBr = br
+                                bestAudioUrl = if (u.startsWith("http")) u else "$base$u"
+                            }
+                        }
+                    }
+
+                    if (audioOnly && bestAudioUrl != null) {
+                        return YtFormat(
+                            itag = 140,
+                            qualityLabel = "Audio M4A",
+                            mimeType = "audio/mp4",
+                            videoUrl = bestAudioUrl,
+                            audioUrl = null,
+                            audioUserAgent = null,
+                            userAgent = "Mozilla/5.0",
+                            contentLength = 0L,
+                            isMuxed = true,
+                            isAudioOnly = true,
+                        )
+                    }
+
+                    // Prefer proxied muxed streams first
+                    for (i in 0 until muxed.length()) {
+                        val f = muxed.optJSONObject(i) ?: continue
+                        val u = f.optString("url")
+                        if (u.isNotBlank()) {
+                            val full = if (u.startsWith("http")) u else "$base$u"
+                            val label = f.optString("qualityLabel").ifBlank { "360p" }
+                            return YtFormat(
+                                itag = f.optString("itag", "18").toIntOrNull() ?: 18,
+                                qualityLabel = label,
+                                mimeType = "video/mp4",
+                                videoUrl = full,
+                                audioUrl = null,
+                                audioUserAgent = null,
+                                userAgent = "Mozilla/5.0",
+                                contentLength = 0L,
+                                isMuxed = true,
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return null
     }
 
     private fun downloadFile(

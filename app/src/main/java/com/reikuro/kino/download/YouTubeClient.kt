@@ -367,12 +367,19 @@ object YouTubeClient {
             }
 
             if (bestAudio != null) {
-                val seenLabels = videoList.map { it.qualityLabel }.toMutableSet()
+                // Prefer H.264 (avc1) over AV1 (av01) for universal MediaMuxer + hardware decode compatibility
+                val mp4Items = mutableListOf<JSONObject>()
                 for (i in 0 until adaptiveArr.length()) {
                     val f = adaptiveArr.optJSONObject(i) ?: continue
                     val url = f.optString("url")
                     val mime = f.optString("mimeType")
-                    if (url.isBlank() || !mime.startsWith("video/mp4")) continue
+                    if (url.isNotBlank() && mime.startsWith("video/mp4")) mp4Items += f
+                }
+                mp4Items.sortBy { if (it.optString("mimeType").contains("avc1")) 0 else 1 }
+                val seenLabels = videoList.map { it.qualityLabel }.toMutableSet()
+                for (f in mp4Items) {
+                    val url = f.optString("url")
+                    val mime = f.optString("mimeType")
                     val label = f.optString("qualityLabel").ifBlank { "${f.optInt("height", 0)}p" }
                     if (label == "0p" || !seenLabels.add(label)) continue
                     videoList += YtFormat(
