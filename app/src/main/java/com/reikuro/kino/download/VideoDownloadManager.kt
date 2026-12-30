@@ -59,7 +59,7 @@ class VideoDownloadManager(
     private val onLibraryUpdated: () -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val semaphore = Semaphore(3) // 3 concurrent downloads
+    private val semaphore = Semaphore(2) // 2 concurrent downloads to avoid googlevideo per-IP 403 rate limits
     private val _jobs = MutableStateFlow<List<VideoDownloadJob>>(emptyList())
     val jobs: StateFlow<List<VideoDownloadJob>> = _jobs.asStateFlow()
 
@@ -227,14 +227,38 @@ class VideoDownloadManager(
                 throw ce
             } catch (primaryErr: Throwable) {
                 if (pausedFlags[job.key] == true) return
-                val mirrorFmt = fetchMirrorFormat(client, job.video.id, activeFormat.isAudioOnly, targetHeight)
-                if (mirrorFmt != null) {
-                    activeFormat = mirrorFmt
+                // Refresh format URLs once (fresh visitorData + VISIONOS stream) before mirror fallback
+                val refreshed = runCatching {
+                    YouTubeClient.getFormats(job.video.id).firstOrNull {
+                        it.isAudioOnly == activeFormat.isAudioOnly && it.qualityLabel == activeFormat.qualityLabel
+                    }
+                }.getOrNull()
+                if (refreshed != null && refreshed.videoUrl != activeFormat.videoUrl) {
+                    activeFormat = refreshed
                     completedChunks.remove("${job.key}:v")
                     completedChunks.remove("${job.key}:a")
-                    downloadBoth(job, activeFormat, client, videoTmp, audioTmp)
+                    runCatching { downloadBoth(job, activeFormat, client, videoTmp, audioTmp) }
+                        .onFailure {
+                            val mirrorFmt = fetchMirrorFormat(client, job.video.id, activeFormat.isAudioOnly, targetHeight)
+                            if (mirrorFmt != null) {
+                                activeFormat = mirrorFmt
+                                completedChunks.remove("${job.key}:v")
+                                completedChunks.remove("${job.key}:a")
+                                downloadBoth(job, activeFormat, client, videoTmp, audioTmp)
+                            } else {
+                                throw RuntimeException("${activeFormat.clientName}: ${it.message}", it)
+                            }
+                        }
                 } else {
-                    throw RuntimeException("${activeFormat.clientName}: ${primaryErr.message}", primaryErr)
+                    val mirrorFmt = fetchMirrorFormat(client, job.video.id, activeFormat.isAudioOnly, targetHeight)
+                    if (mirrorFmt != null) {
+                        activeFormat = mirrorFmt
+                        completedChunks.remove("${job.key}:v")
+                        completedChunks.remove("${job.key}:a")
+                        downloadBoth(job, activeFormat, client, videoTmp, audioTmp)
+                    } else {
+                        throw RuntimeException("${activeFormat.clientName}: ${primaryErr.message}", primaryErr)
+                    }
                 }
             }
 
@@ -301,23 +325,16 @@ class VideoDownloadManager(
             }
         }
 
-        val vidTask = async {
-            downloadFileParallel(job.key, "v", client, format.videoUrl, format.userAgent, format.contentLength, videoTmp) { bytes ->
-                vidBytes.set(bytes)
+        downloadFileParallel(job.key, "v", client, format.videoUrl, format.userAgent, format.contentLength, videoTmp) { bytes ->
+            vidBytes.set(bytes)
+            report()
+        }
+        if (hasAudio) {
+            downloadFileParallel(job.key, "a", client, format.audioUrl!!, format.audioUserAgent ?: format.userAgent, format.audioContentLength, audioTmp) { bytes ->
+                audBytes.set(bytes)
                 report()
             }
         }
-        val audTask = if (hasAudio) {
-            async {
-                downloadFileParallel(job.key, "a", client, format.audioUrl!!, format.audioUserAgent ?: format.userAgent, format.audioContentLength, audioTmp) { bytes ->
-                    audBytes.set(bytes)
-                    report()
-                }
-            }
-        } else null
-
-        vidTask.await()
-        audTask?.await()
         patch(job.key) { it.copy(progress = 0.96f, downloadedBytes = combinedTotal, totalBytes = combinedTotal) }
     }
 
@@ -338,7 +355,7 @@ class VideoDownloadManager(
         val total = if (knownSize > 0) knownSize else clenFromUrl(url)
         val isGooglevideo = url.contains("googlevideo.com")
         val chunkSize = 2L * 1024 * 1024
-        val parallelWorkers = 6
+        val parallelWorkers = 3
 
         if (!isGooglevideo || total <= chunkSize) {
             downloadFileSingle(jobKey, client, url, userAgent, total, dest, onBytes)
