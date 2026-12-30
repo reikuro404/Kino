@@ -1,0 +1,433 @@
+package com.reikuro.kino.ui
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.videoFrameMillis
+import com.reikuro.kino.data.KinoSettings
+import com.reikuro.kino.library.VideoFolder
+import com.reikuro.kino.library.VideoItem
+import java.util.Locale
+
+enum class SortBy { DATE, NAME, SIZE, DURATION }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LibraryScreen(
+    videos: List<VideoItem>,
+    folders: List<VideoFolder>,
+    scanning: Boolean,
+    hasPermission: Boolean,
+    settings: KinoSettings,
+    onRequestPermission: () -> Unit,
+    onRefresh: () -> Unit,
+    onPlayVideo: (VideoItem) -> Unit,
+    onPlayStream: (uri: String, title: String, headers: Map<String, String>) -> Unit,
+    onUpdateSettings: ((KinoSettings) -> KinoSettings) -> Unit,
+) {
+    var tab by remember { mutableIntStateOf(0) } // 0 = Folders, 1 = All Videos
+    var selectedFolder by remember { mutableStateOf<VideoFolder?>(null) }
+    var search by remember { mutableStateOf("") }
+    var sortBy by remember { mutableStateOf(SortBy.DATE) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showStreamDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            onPlayStream(uri.toString(), uri.lastPathSegment ?: "Local Video", emptyMap())
+        }
+    }
+
+    val filteredVideos = remember(videos, selectedFolder, search, sortBy) {
+        val base = selectedFolder?.videos ?: videos
+        val q = search.trim().lowercase()
+        val queried = if (q.isEmpty()) base else base.filter {
+            it.title.lowercase().contains(q) || it.folderName.lowercase().contains(q)
+        }
+        when (sortBy) {
+            SortBy.DATE -> queried.sortedByDescending { it.dateAddedSec }
+            SortBy.NAME -> queried.sortedBy { it.title.lowercase() }
+            SortBy.SIZE -> queried.sortedByDescending { it.sizeBytes }
+            SortBy.DURATION -> queried.sortedByDescending { it.durationMs }
+        }
+    }
+
+    Scaffold(
+        containerColor = Color(0xFF0A0A0F),
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color(0xFF0A0A0F),
+                    titleContentColor = Color.White,
+                    actionIconContentColor = Color.White,
+                ),
+                navigationIcon = {
+                    if (selectedFolder != null) {
+                        IconButton(onClick = { selectedFolder = null }) {
+                            Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+                        }
+                    }
+                },
+                title = {
+                    Column {
+                        Text(
+                            text = selectedFolder?.name ?: "Kino",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 20.sp,
+                        )
+                        if (settings.torEnabled) {
+                            Text("Tor SOCKS5 Active (${settings.torHost}:${settings.torPort})", color = Color(0xFF22D3EE), fontSize = 11.sp)
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { filePicker.launch(arrayOf("video/*", "*/*")) }) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = "Open File")
+                    }
+                    IconButton(onClick = { showStreamDialog = true }) {
+                        Icon(Icons.Default.Public, contentDescription = "Network / Tor Stream")
+                    }
+                    Box {
+                        IconButton(onClick = { showSortMenu = true }) {
+                            Icon(Icons.Default.Sort, contentDescription = "Sort")
+                        }
+                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                            SortBy.entries.forEach { s ->
+                                DropdownMenuItem(
+                                    text = { Text(s.name.lowercase().replaceFirstChar { it.uppercase() }) },
+                                    trailingIcon = { if (sortBy == s) Icon(Icons.Default.Check, null) },
+                                    onClick = { sortBy = s; showSortMenu = false }
+                                )
+                            }
+                        }
+                    }
+                    IconButton(onClick = { showSettingsDialog = true }) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                placeholder = { Text("Search videos or folders…", color = Color(0xFF71717A)) },
+                leadingIcon = { Icon(Icons.Default.Search, null, tint = Color(0xFF71717A)) },
+                trailingIcon = {
+                    if (search.isNotEmpty()) {
+                        IconButton(onClick = { search = "" }) {
+                            Icon(Icons.Default.Clear, null, tint = Color(0xFF71717A))
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = Color(0xFF22D3EE),
+                    unfocusedBorderColor = Color(0xFF27272A),
+                    focusedContainerColor = Color(0xFF14141B),
+                    unfocusedContainerColor = Color(0xFF14141B),
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+            )
+
+            if (selectedFolder == null) {
+                TabRow(
+                    selectedTabIndex = tab,
+                    containerColor = Color(0xFF0A0A0F),
+                    contentColor = Color(0xFF22D3EE),
+                ) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Folders (${folders.size})") })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("All Videos (${videos.size})") })
+                }
+            }
+
+            if (!hasPermission) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                        Icon(Icons.Default.VideoLibrary, null, tint = Color(0xFF22D3EE), modifier = Modifier.size(56.dp))
+                        Spacer(Modifier.height(12.dp))
+                        Text("Storage permission needed to list local videos", color = Color.White, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = onRequestPermission) { Text("Grant Permission") }
+                    }
+                }
+            } else if (scanning && videos.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Color(0xFF22D3EE))
+                }
+            } else if (selectedFolder == null && tab == 0 && search.isBlank()) {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+                    items(folders, key = { it.name }) { folder ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedFolder = folder }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF1A1A26)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.Folder, null, tint = Color(0xFF22D3EE), modifier = Modifier.size(30.dp))
+                            }
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(folder.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${folder.videos.size} videos · ${formatBytes(folder.totalSize)}", color = Color(0xFFA1A1AA), fontSize = 12.sp)
+                            }
+                            Icon(Icons.Default.ChevronRight, null, tint = Color(0xFF52525B))
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+                    items(filteredVideos, key = { it.id }) { v ->
+                        VideoRow(video = v, onClick = { onPlayVideo(v) })
+                    }
+                }
+            }
+        }
+    }
+
+    if (showStreamDialog) {
+        NetworkStreamDialog(
+            settings = settings,
+            onDismiss = { showStreamDialog = false },
+            onPlay = { url, title, headers ->
+                showStreamDialog = false
+                onPlayStream(url, title, headers)
+            }
+        )
+    }
+
+    if (showSettingsDialog) {
+        SettingsDialog(
+            settings = settings,
+            onDismiss = { showSettingsDialog = false },
+            onUpdate = onUpdateSettings,
+            onRescan = { showSettingsDialog = false; onRefresh() }
+        )
+    }
+}
+
+@Composable
+private fun VideoRow(video: VideoItem, onClick: () -> Unit) {
+    val context = LocalContext.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(118.dp)
+                .height(68.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF181820))
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(video.uri)
+                    .videoFrameMillis(1500)
+                    .crossfade(false)
+                    .build(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Text(
+                text = formatMs(video.durationMs),
+                color = Color.White,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .background(Color(0xCC000000), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(video.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "${if (video.height > 0) "${video.height}p · " else ""}${formatBytes(video.sizeBytes)}",
+                color = Color(0xFFA1A1AA),
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun NetworkStreamDialog(
+    settings: KinoSettings,
+    onDismiss: () -> Unit,
+    onPlay: (url: String, title: String, headers: Map<String, String>) -> Unit,
+) {
+    var url by remember { mutableStateOf("") }
+    var userAgent by remember { mutableStateOf("") }
+    var referer by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF181822),
+        titleContentColor = Color.White,
+        title = { Text("Play Network / Tor Stream") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Supports HTTP/HTTPS, HLS (.m3u8), DASH (.mpd), RTSP, WebDAV, and .onion links (routed via Tor SOCKS5 ${settings.torHost}:${settings.torPort} when Orbot/Tor is running).",
+                    color = Color(0xFFA1A1AA),
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("Stream URL (http://, https://, .onion)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = userAgent,
+                    onValueChange = { userAgent = it },
+                    label = { Text("Optional User-Agent") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = referer,
+                    onValueChange = { referer = it },
+                    label = { Text("Optional Referer") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = url.isNotBlank(),
+                onClick = {
+                    val headers = buildMap {
+                        if (userAgent.isNotBlank()) put("User-Agent", userAgent.trim())
+                        if (referer.isNotBlank()) put("Referer", referer.trim())
+                    }
+                    onPlay(url.trim(), url.trim().substringAfterLast('/').ifBlank { "Network Stream" }, headers)
+                }
+            ) { Text("Play") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun SettingsDialog(
+    settings: KinoSettings,
+    onDismiss: () -> Unit,
+    onUpdate: ((KinoSettings) -> KinoSettings) -> Unit,
+    onRescan: () -> Unit,
+) {
+    var host by remember(settings.torHost) { mutableStateOf(settings.torHost) }
+    var port by remember(settings.torPort) { mutableStateOf(settings.torPort.toString()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF181822),
+        titleContentColor = Color.White,
+        title = { Text("Kino Settings") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Always route streams via Tor", color = Color.White, fontSize = 14.sp)
+                    Switch(checked = settings.torEnabled, onCheckedChange = { v -> onUpdate { it.copy(torEnabled = v) } })
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Auto-Tor for .onion links", color = Color.White, fontSize = 14.sp)
+                    Switch(checked = settings.torAutoOnion, onCheckedChange = { v -> onUpdate { it.copy(torAutoOnion = v) } })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = host,
+                        onValueChange = { host = it; onUpdate { s -> s.copy(torHost = it) } },
+                        label = { Text("SOCKS5 Host") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.4f)
+                    )
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = {
+                            port = it
+                            it.toIntOrNull()?.let { p -> onUpdate { s -> s.copy(torPort = p) } }
+                        },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Resume playback", color = Color.White, fontSize = 14.sp)
+                    Switch(checked = settings.resumePlayback, onCheckedChange = { v -> onUpdate { it.copy(resumePlayback = v) } })
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Background play", color = Color.White, fontSize = 14.sp)
+                    Switch(checked = settings.backgroundPlay, onCheckedChange = { v -> onUpdate { it.copy(backgroundPlay = v) } })
+                }
+                TextButton(onClick = onRescan) { Text("Rescan Video Library") }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+    )
+}
+
+fun formatMs(ms: Long): String {
+    if (ms <= 0) return "0:00"
+    val totalSec = ms / 1000
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    else String.format(Locale.US, "%d:%02d", m, s)
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1024) String.format(Locale.US, "%.1f GB", mb / 1024.0)
+    else String.format(Locale.US, "%.1f MB", mb)
+}
