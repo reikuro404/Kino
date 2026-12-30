@@ -147,7 +147,7 @@ class VideoDownloadManager(
                     activeFormat = mirrorFmt
                     downloadBoth(job, activeFormat, client, videoTmp, audioTmp)
                 } else {
-                    throw primaryErr
+                    throw RuntimeException("${activeFormat.clientName}: ${primaryErr.message}", primaryErr)
                 }
             }
 
@@ -182,7 +182,7 @@ class VideoDownloadManager(
             patch(job.key) { it.copy(progress = p * weight) }
         }
         if (format.audioUrl != null) {
-            downloadFile(client, format.audioUrl, format.audioUserAgent ?: format.userAgent, 0L, audioTmp) { p ->
+            downloadFile(client, format.audioUrl, format.audioUserAgent ?: format.userAgent, format.audioContentLength, audioTmp) { p ->
                 patch(job.key) { it.copy(progress = 0.8f + p * 0.15f) }
             }
         }

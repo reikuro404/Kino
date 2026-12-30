@@ -26,10 +26,12 @@ data class YtFormat(
     val videoUrl: String,
     val audioUrl: String?,
     val audioUserAgent: String?,
+    val audioContentLength: Long = 0L,
     val userAgent: String,
     val contentLength: Long,
     val isMuxed: Boolean,
     val isAudioOnly: Boolean = false,
+    val clientName: String = "VISIONOS",
 )
 
 object YouTubeClient {
@@ -272,23 +274,75 @@ object YouTubeClient {
         return sb.toString()
     }
 
+    @Volatile
+    private var cachedVisitorData: String? = null
+    @Volatile
+    private var cachedVisitorAt: Long = 0L
+    private const val VISITOR_TTL_MS = 15L * 60 * 1000
+
+    private fun fetchVisitorData(videoId: String, forceRefresh: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && !cachedVisitorData.isNullOrBlank() && now - cachedVisitorAt < VISITOR_TTL_MS) {
+            return cachedVisitorData
+        }
+        val urls = listOf(
+            "https://www.youtube.com/watch?v=$videoId",
+            "https://www.youtube.com/",
+        )
+        val regex = Regex("\"VISITOR_DATA\":\"([^\"]+)\"")
+        for (u in urls) {
+            try {
+                val req = Request.Builder()
+                    .url(u)
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string() ?: return@use
+                    val found = regex.find(body)?.groupValues?.getOrNull(1)
+                    if (!found.isNullOrBlank()) {
+                        cachedVisitorData = found
+                        cachedVisitorAt = now
+                        return found
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return cachedVisitorData
+    }
+
     suspend fun getFormats(videoId: String): List<YtFormat> = withContext(Dispatchers.IO) {
         var lastError = "No playable formats found"
-        for (client in CLIENTS) {
+        // Always try VISIONOS first with a visitorData token (proven to return 200 for full video+audio)
+        val visionOs = CLIENTS.first()
+        for (refresh in listOf(false, true)) {
+            val visitor = fetchVisitorData(videoId, forceRefresh = refresh)
             try {
-                val formats = fetchPlayerFormats(videoId, client)
+                val formats = fetchPlayerFormats(videoId, visionOs, visitor)
                 if (formats.isNotEmpty()) return@withContext formats
             } catch (e: Throwable) {
-                lastError = e.message ?: lastError
+                lastError = "${visionOs.name}: ${e.message}"
+            }
+        }
+        // Fallback to remaining clients with visitorData
+        val visitor = cachedVisitorData
+        for (client in CLIENTS.drop(1)) {
+            try {
+                val formats = fetchPlayerFormats(videoId, client, visitor)
+                if (formats.isNotEmpty()) return@withContext formats
+            } catch (e: Throwable) {
+                lastError = "${client.name}: ${e.message}"
             }
         }
         error(lastError)
     }
 
-    private fun fetchPlayerFormats(videoId: String, profile: ClientProfile): List<YtFormat> {
+    private fun fetchPlayerFormats(videoId: String, profile: ClientProfile, visitorData: String?): List<YtFormat> {
         val clientObj = JSONObject().apply {
             put("clientName", profile.name)
             put("clientVersion", profile.version)
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
             val keys = profile.extra.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
@@ -301,11 +355,15 @@ object YouTubeClient {
             put("contentCheckOk", true)
             put("racyCheckOk", true)
         }
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("User-Agent", profile.userAgent)
             .header("X-YouTube-Client-Name", profile.clientIdHeader)
             .header("X-YouTube-Client-Version", profile.version)
+        if (!visitorData.isNullOrBlank()) {
+            reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+        }
+        val req = reqBuilder
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
 
@@ -341,6 +399,7 @@ object YouTubeClient {
                         contentLength = f.optString("contentLength", "0").toLongOrNull() ?: 0L,
                         isMuxed = true,
                         isAudioOnly = true,
+                        clientName = profile.name,
                     )
                 }
             }
@@ -363,6 +422,7 @@ object YouTubeClient {
                     userAgent = profile.userAgent,
                     contentLength = f.optString("contentLength", "0").toLongOrNull() ?: 0L,
                     isMuxed = true,
+                    clientName = profile.name,
                 )
             }
 
@@ -389,9 +449,11 @@ object YouTubeClient {
                         videoUrl = url,
                         audioUrl = bestAudio.videoUrl,
                         audioUserAgent = bestAudio.userAgent,
+                        audioContentLength = bestAudio.contentLength,
                         userAgent = profile.userAgent,
                         contentLength = f.optString("contentLength", "0").toLongOrNull() ?: 0L,
                         isMuxed = false,
+                        clientName = profile.name,
                     )
                 }
             }
