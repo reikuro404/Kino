@@ -35,13 +35,13 @@ object DataSourceFactoryProvider {
             )
             builder.proxy(proxy)
             // Prevent local DNS leaks for .onion hosts by returning an unresolved placeholder; SOCKS5 resolves remotely
-            builder.dns { hostname ->
+            builder.dns(okhttp3.Dns { hostname ->
                 if (hostname.endsWith(".onion", ignoreCase = true)) {
                     listOf(InetAddress.getByAddress(hostname, byteArrayOf(127, 0, 0, 1)))
                 } else {
                     okhttp3.Dns.SYSTEM.lookup(hostname)
                 }
-            }
+            })
         }
         return builder.build()
     }
