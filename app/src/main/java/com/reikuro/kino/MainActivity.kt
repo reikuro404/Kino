@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
     private var activeUri by mutableStateOf<String?>(null)
     private var activeTitle by mutableStateOf("")
     private var isInPip by mutableStateOf(false)
+    private var bgPlayActive by mutableStateOf(false)
     private var videos by mutableStateOf<List<VideoItem>>(emptyList())
     private var folders by mutableStateOf<List<VideoFolder>>(emptyList())
     private var scanning by mutableStateOf(false)
@@ -82,10 +83,15 @@ class MainActivity : ComponentActivity() {
                         settings = settings,
                         effects = effects,
                         isInPip = isInPip,
+                        bgPlayActive = bgPlayActive,
+                        onToggleBgPlay = { bgPlayActive = !bgPlayActive },
                         onEnterPip = { enterPipMode() },
                         onBack = {
                             saveCurrentProgress()
-                            p.pause()
+                            bgPlayActive = false
+                            p.stop()
+                            p.release()
+                            player = null
                             activeUri = null
                         }
                     )
@@ -149,6 +155,7 @@ class MainActivity : ComponentActivity() {
         exo.play()
 
         player = exo
+        bgPlayActive = false
         activeUri = uriString
         activeTitle = title
     }
@@ -176,7 +183,8 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         saveCurrentProgress()
-        if (!settingsStore.state.value.backgroundPlay && !isInPip) {
+        val keepPlaying = bgPlayActive || settingsStore.state.value.backgroundPlay || isInPip
+        if (!keepPlaying) {
             player?.pause()
         }
     }
