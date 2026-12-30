@@ -199,9 +199,12 @@ fun DownloadScreen(
                             }
                         }
                     }
-                    items(jobs, key = { it.key }) { job ->
+                    items(jobs.take(5), key = { it.key }) { job ->
                         JobCard(
                             job = job,
+                            onPause = { downloadManager.pause(job.key) },
+                            onResume = { downloadManager.resume(job.key, settings) },
+                            onCancel = { downloadManager.cancel(job.key) },
                             onPlay = { uri -> onPlayLocalUri(uri, "${job.video.title} [${job.qualityLabel}]") },
                             onRetry = { downloadManager.retry(job, settings) }
                         )
@@ -475,10 +478,18 @@ private fun FormatOptionRow(fmt: YtFormat, onClick: () -> Unit) {
 }
 
 @Composable
-private fun JobCard(job: VideoDownloadJob, onPlay: (String) -> Unit, onRetry: () -> Unit) {
+private fun JobCard(
+    job: VideoDownloadJob,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onPlay: (String) -> Unit,
+    onRetry: () -> Unit,
+) {
     val statusText = when (job.status) {
         DlStatus.QUEUED -> "Queued…"
-        DlStatus.DOWNLOADING -> "Downloading ${(job.progress * 100).toInt()}%"
+        DlStatus.DOWNLOADING -> "${(job.progress * 100).toInt()}% · ${formatBytes(job.downloadedBytes)} / ${formatBytes(job.totalBytes)}"
+        DlStatus.PAUSED -> "Paused at ${(job.progress * 100).toInt()}%"
         DlStatus.MUXING -> "Muxing HD audio + video…"
         DlStatus.SAVING -> if (job.isAudioOnly) "Saving to Music/Kino…" else "Saving to Movies/Kino…"
         DlStatus.DONE -> "Saved to library"
@@ -487,6 +498,7 @@ private fun JobCard(job: VideoDownloadJob, onPlay: (String) -> Unit, onRetry: ()
     val statusColor = when (job.status) {
         DlStatus.DONE -> Color(0xFF22C55E)
         DlStatus.ERROR -> Color(0xFFEF4444)
+        DlStatus.PAUSED -> Color(0xFFF59E0B)
         else -> Color(0xFF22D3EE)
     }
     Row(
@@ -509,17 +521,23 @@ private fun JobCard(job: VideoDownloadJob, onPlay: (String) -> Unit, onRetry: ()
         Column(Modifier.weight(1f)) {
             Text("${job.video.title} [${job.qualityLabel}]", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(statusText, color = statusColor, fontSize = 11.sp, maxLines = 2)
-            if (job.status == DlStatus.DOWNLOADING || job.status == DlStatus.MUXING) {
+            if (job.status == DlStatus.DOWNLOADING || job.status == DlStatus.PAUSED || job.status == DlStatus.MUXING) {
                 Spacer(Modifier.height(4.dp))
-                LinearProgressIndicator(progress = { job.progress }, color = Color(0xFF22D3EE), modifier = Modifier.fillMaxWidth())
+                LinearProgressIndicator(progress = { job.progress }, color = statusColor, modifier = Modifier.fillMaxWidth())
             }
         }
-        if (job.status == DlStatus.DONE) {
-            Icon(Icons.Default.PlayCircle, null, tint = Color(0xFF22D3EE), modifier = Modifier.size(28.dp))
-        } else if (job.status == DlStatus.ERROR) {
-            IconButton(onClick = onRetry) {
-                Icon(Icons.Default.Refresh, "Retry", tint = Color.White)
+        when (job.status) {
+            DlStatus.DOWNLOADING, DlStatus.QUEUED -> {
+                IconButton(onClick = onPause) { Icon(Icons.Default.Pause, "Pause", tint = Color(0xFFF59E0B)) }
+                IconButton(onClick = onCancel) { Icon(Icons.Default.Close, "Cancel", tint = Color(0xFFEF4444)) }
             }
+            DlStatus.PAUSED -> {
+                IconButton(onClick = onResume) { Icon(Icons.Default.PlayArrow, "Resume", tint = Color(0xFF22C55E)) }
+                IconButton(onClick = onCancel) { Icon(Icons.Default.Close, "Cancel", tint = Color(0xFFEF4444)) }
+            }
+            DlStatus.DONE -> Icon(Icons.Default.PlayCircle, null, tint = Color(0xFF22C55E), modifier = Modifier.size(28.dp))
+            DlStatus.ERROR -> IconButton(onClick = onRetry) { Icon(Icons.Default.Refresh, "Retry", tint = Color.White) }
+            else -> {}
         }
     }
 }

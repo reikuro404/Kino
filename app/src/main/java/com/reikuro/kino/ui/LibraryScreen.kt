@@ -166,14 +166,21 @@ fun LibraryScreen(
             )
 
             if (selectedFolder == null) {
+                val dlJobs by downloadManager.jobs.collectAsState()
+                val activeDlCount = dlJobs.count { it.status == com.reikuro.kino.download.DlStatus.DOWNLOADING || it.status == com.reikuro.kino.download.DlStatus.QUEUED }
                 TabRow(
                     selectedTabIndex = tab,
                     containerColor = Color(0xFF0A0A0F),
                     contentColor = Color(0xFF22D3EE),
                 ) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Folders (${folders.size})") })
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("All (${videos.size})") })
-                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Download") })
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Folders", maxLines = 1) })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("All", maxLines = 1) })
+                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Search", maxLines = 1) })
+                    Tab(
+                        selected = tab == 3,
+                        onClick = { tab = 3 },
+                        text = { Text(if (activeDlCount > 0) "Queue ($activeDlCount)" else "Queue", maxLines = 1) }
+                    )
                 }
             }
 
@@ -183,6 +190,12 @@ fun LibraryScreen(
                     downloadManager = downloadManager,
                     appScope = appScope,
                     onPreviewStream = onPlayStream,
+                    onPlayLocalUri = { uri, title -> onPlayStream(uri, title, emptyMap()) },
+                )
+            } else if (tab == 3 && selectedFolder == null) {
+                DownloadsQueueScreen(
+                    settings = settings,
+                    downloadManager = downloadManager,
                     onPlayLocalUri = { uri, title -> onPlayStream(uri, title, emptyMap()) },
                 )
             } else if (!hasPermission) {

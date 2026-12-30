@@ -12,9 +12,14 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.reikuro.kino.data.KinoSettings
 import com.reikuro.kino.player.DataSourceFactoryProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,9 +30,14 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
-enum class DlStatus { QUEUED, DOWNLOADING, MUXING, SAVING, DONE, ERROR }
+enum class DlStatus { QUEUED, DOWNLOADING, PAUSED, MUXING, SAVING, DONE, ERROR }
 
 data class VideoDownloadJob(
     val key: String,
@@ -36,6 +46,9 @@ data class VideoDownloadJob(
     val isAudioOnly: Boolean = false,
     val status: DlStatus = DlStatus.QUEUED,
     val progress: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
     val error: String? = null,
     val savedUri: Uri? = null,
     val format: YtFormat? = null,
@@ -50,25 +63,99 @@ class VideoDownloadManager(
     private val _jobs = MutableStateFlow<List<VideoDownloadJob>>(emptyList())
     val jobs: StateFlow<List<VideoDownloadJob>> = _jobs.asStateFlow()
 
+    private val activeTasks = ConcurrentHashMap<String, Job>()
+    private val pausedFlags = ConcurrentHashMap<String, Boolean>()
+    private val completedChunks = ConcurrentHashMap<String, MutableSet<Int>>()
+    private val activeCalls = ConcurrentHashMap<String, MutableSet<okhttp3.Call>>()
+
+    private fun cacheDir() = File(context.cacheDir, "kino-dl").apply { mkdirs() }
+
+    private fun tempFiles(job: VideoDownloadJob, format: YtFormat): Triple<File, File, File> {
+        val dir = cacheDir()
+        val ext = if (format.isAudioOnly) "m4a" else "mp4"
+        return Triple(
+            File(dir, "${job.video.id}_${format.itag}_v.$ext"),
+            File(dir, "${job.video.id}_${format.itag}_a.m4a"),
+            File(dir, "${job.video.id}_${format.itag}_out.mp4"),
+        )
+    }
+
     fun enqueue(video: YtVideo, format: YtFormat, settings: KinoSettings) {
         val key = "${video.id}:${format.qualityLabel}"
-        val existing = _jobs.value.find { it.key == key && it.status != DlStatus.ERROR }
-        if (existing != null) return
+        val existing = _jobs.value.find { it.key == key }
+        if (existing != null && existing.status != DlStatus.ERROR && existing.status != DlStatus.PAUSED) return
 
-        val job = VideoDownloadJob(
-            key = key,
-            video = video,
-            qualityLabel = format.qualityLabel,
-            isAudioOnly = format.isAudioOnly,
-            format = format,
-        )
+        val totalEst = (if (format.contentLength > 0) format.contentLength else clenFromUrl(format.videoUrl)) +
+            (if (format.audioUrl != null) (if (format.audioContentLength > 0) format.audioContentLength else clenFromUrl(format.audioUrl)) else 0L)
+
+        val job = existing?.copy(status = DlStatus.QUEUED, error = null, speedBytesPerSec = 0L, format = format)
+            ?: VideoDownloadJob(
+                key = key,
+                video = video,
+                qualityLabel = format.qualityLabel,
+                isAudioOnly = format.isAudioOnly,
+                totalBytes = totalEst,
+                format = format,
+            )
+
+        pausedFlags.remove(key)
         _jobs.value = listOf(job) + _jobs.value.filterNot { it.key == key }
+        launchJob(job, format, settings)
+    }
 
-        scope.launch {
+    private fun launchJob(job: VideoDownloadJob, format: YtFormat, settings: KinoSettings) {
+        activeTasks[job.key]?.cancel()
+        val task = scope.launch {
             semaphore.withPermit {
+                if (pausedFlags[job.key] == true) return@withPermit
                 runJob(job, format, settings)
             }
         }
+        activeTasks[job.key] = task
+    }
+
+    fun pause(key: String) {
+        pausedFlags[key] = true
+        activeCalls[key]?.forEach { runCatching { it.cancel() } }
+        activeTasks.remove(key)?.cancel()
+        patch(key) { if (it.status == DlStatus.DOWNLOADING || it.status == DlStatus.QUEUED) it.copy(status = DlStatus.PAUSED, speedBytesPerSec = 0L) else it }
+    }
+
+    fun resume(key: String, settings: KinoSettings) {
+        val job = _jobs.value.find { it.key == key } ?: return
+        pausedFlags.remove(key)
+        val fmt = job.format
+        if (fmt != null) {
+            patch(key) { it.copy(status = DlStatus.QUEUED, error = null, speedBytesPerSec = 0L) }
+            launchJob(job, fmt, settings)
+        } else {
+            val h = job.qualityLabel.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 720
+            cancel(key)
+            enqueueBatch(listOf(job.video), job.isAudioOnly, h, settings)
+        }
+    }
+
+    fun cancel(key: String) {
+        pausedFlags[key] = true
+        activeCalls.remove(key)?.forEach { runCatching { it.cancel() } }
+        activeTasks.remove(key)?.cancel()
+        val job = _jobs.value.find { it.key == key }
+        if (job?.format != null) {
+            val (v, a, m) = tempFiles(job, job.format)
+            v.delete(); a.delete(); m.delete()
+        }
+        completedChunks.remove("${key}:v")
+        completedChunks.remove("${key}:a")
+        pausedFlags.remove(key)
+        _jobs.value = _jobs.value.filterNot { it.key == key }
+    }
+
+    fun pauseAll() {
+        _jobs.value.filter { it.status == DlStatus.DOWNLOADING || it.status == DlStatus.QUEUED }.forEach { pause(it.key) }
+    }
+
+    fun resumeAll(settings: KinoSettings) {
+        _jobs.value.filter { it.status == DlStatus.PAUSED || it.status == DlStatus.ERROR }.forEach { resume(it.key, settings) }
     }
 
     fun enqueueBatch(videos: List<YtVideo>, preferAudio: Boolean, preferredHeight: Int, settings: KinoSettings) {
@@ -81,9 +168,11 @@ class VideoDownloadManager(
                 qualityLabel = if (preferAudio) "Audio M4A" else "${preferredHeight}p",
                 isAudioOnly = preferAudio,
             )
+            pausedFlags.remove(key)
             _jobs.value = listOf(job) + _jobs.value.filterNot { it.key == key }
-            scope.launch {
+            val task = scope.launch {
                 semaphore.withPermit {
+                    if (pausedFlags[job.key] == true) return@withPermit
                     try {
                         val formats = YouTubeClient.getFormats(video.id)
                         val picked = if (preferAudio) {
@@ -96,24 +185,21 @@ class VideoDownloadManager(
                         } ?: error("No matching format")
                         patch(job.key) { it.copy(qualityLabel = picked.qualityLabel, format = picked) }
                         runJob(job.copy(qualityLabel = picked.qualityLabel), picked, settings)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Throwable) {
-                        patch(job.key) { it.copy(status = DlStatus.ERROR, error = e.message?.take(160) ?: "Failed") }
+                        if (pausedFlags[job.key] != true) {
+                            patch(job.key) { it.copy(status = DlStatus.ERROR, speedBytesPerSec = 0L, error = e.message?.take(160) ?: "Failed") }
+                        }
                     }
                 }
             }
+            activeTasks[key] = task
         }
     }
 
     fun retry(job: VideoDownloadJob, settings: KinoSettings) {
-        val fmt = job.format
-        if (fmt != null) {
-            _jobs.value = _jobs.value.filterNot { it.key == job.key }
-            enqueue(job.video, fmt, settings)
-        } else {
-            _jobs.value = _jobs.value.filterNot { it.key == job.key }
-            val h = job.qualityLabel.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 720
-            enqueueBatch(listOf(job.video), job.isAudioOnly, h, settings)
-        }
+        resume(job.key, settings)
     }
 
     fun clearFinished() {
@@ -124,68 +210,295 @@ class VideoDownloadManager(
         _jobs.value = _jobs.value.map { if (it.key == key) fn(it) else it }
     }
 
-    private fun runJob(job: VideoDownloadJob, format: YtFormat, settings: KinoSettings) {
-        val cacheDir = File(context.cacheDir, "kino-dl").apply { mkdirs() }
-        val ext = if (format.isAudioOnly) "m4a" else "mp4"
-        val videoTmp = File(cacheDir, "${job.video.id}_${format.itag}_v.$ext")
-        val audioTmp = File(cacheDir, "${job.video.id}_${format.itag}_a.m4a")
-        val muxedTmp = File(cacheDir, "${job.video.id}_${format.itag}_out.mp4")
+    private suspend fun runJob(job: VideoDownloadJob, format: YtFormat, settings: KinoSettings) {
+        val (videoTmp, audioTmp, muxedTmp) = tempFiles(job, format)
+        activeCalls[job.key] = Collections.newSetFromMap(ConcurrentHashMap())
 
         try {
             val client = DataSourceFactoryProvider.buildOkHttp(settings.torEnabled, settings.torHost, settings.torPort)
-            patch(job.key) { it.copy(status = DlStatus.DOWNLOADING, progress = 0f, error = null) }
+            patch(job.key) { it.copy(status = DlStatus.DOWNLOADING, error = null) }
 
             val targetHeight = format.qualityLabel.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 720
             var activeFormat = format
 
             try {
                 downloadBoth(job, activeFormat, client, videoTmp, audioTmp)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (primaryErr: Throwable) {
-                // If direct YouTube URL returned 403, fall back to Invidious (?local=true) / Piped mirrors
+                if (pausedFlags[job.key] == true) return
                 val mirrorFmt = fetchMirrorFormat(client, job.video.id, activeFormat.isAudioOnly, targetHeight)
                 if (mirrorFmt != null) {
                     activeFormat = mirrorFmt
+                    completedChunks.remove("${job.key}:v")
+                    completedChunks.remove("${job.key}:a")
                     downloadBoth(job, activeFormat, client, videoTmp, audioTmp)
                 } else {
                     throw RuntimeException("${activeFormat.clientName}: ${primaryErr.message}", primaryErr)
                 }
             }
 
+            if (pausedFlags[job.key] == true) return
+
             val finalFile: File = if (activeFormat.audioUrl != null) {
-                patch(job.key) { it.copy(status = DlStatus.MUXING, progress = 0.96f) }
+                patch(job.key) { it.copy(status = DlStatus.MUXING, progress = 0.97f, speedBytesPerSec = 0L) }
                 muxMp4(videoTmp, audioTmp, muxedTmp)
                 muxedTmp
             } else {
                 videoTmp
             }
 
-            patch(job.key) { it.copy(status = DlStatus.SAVING, progress = 0.99f) }
+            patch(job.key) { it.copy(status = DlStatus.SAVING, progress = 0.99f, speedBytesPerSec = 0L) }
             val savedUri = if (activeFormat.isAudioOnly) {
                 saveAudioToLibrary(finalFile, "${sanitize(job.video.title)}.m4a")
             } else {
                 saveVideoToGallery(finalFile, "${sanitize(job.video.title)} [${activeFormat.qualityLabel}].mp4")
             }
-            patch(job.key) { it.copy(status = DlStatus.DONE, progress = 1f, savedUri = savedUri) }
+            patch(job.key) { it.copy(status = DlStatus.DONE, progress = 1f, speedBytesPerSec = 0L, savedUri = savedUri) }
+            videoTmp.delete(); audioTmp.delete(); muxedTmp.delete()
+            completedChunks.remove("${job.key}:v")
+            completedChunks.remove("${job.key}:a")
             onLibraryUpdated()
+        } catch (ce: CancellationException) {
+            if (pausedFlags[job.key] == true) {
+                patch(job.key) { it.copy(status = DlStatus.PAUSED, speedBytesPerSec = 0L) }
+            }
         } catch (e: Throwable) {
-            patch(job.key) { it.copy(status = DlStatus.ERROR, error = e.message?.take(160) ?: "Download failed") }
+            if (pausedFlags[job.key] == true) {
+                patch(job.key) { it.copy(status = DlStatus.PAUSED, speedBytesPerSec = 0L) }
+            } else {
+                patch(job.key) { it.copy(status = DlStatus.ERROR, speedBytesPerSec = 0L, error = e.message?.take(160) ?: "Download failed") }
+            }
         } finally {
-            videoTmp.delete()
-            audioTmp.delete()
-            muxedTmp.delete()
+            activeCalls.remove(job.key)
+            activeTasks.remove(job.key)
         }
     }
 
-    private fun downloadBoth(job: VideoDownloadJob, format: YtFormat, client: OkHttpClient, videoTmp: File, audioTmp: File) {
-        downloadFile(client, format.videoUrl, format.userAgent, format.contentLength, videoTmp) { p ->
-            val weight = if (format.audioUrl != null) 0.8f else 1.0f
-            patch(job.key) { it.copy(progress = p * weight) }
-        }
-        if (format.audioUrl != null) {
-            downloadFile(client, format.audioUrl, format.audioUserAgent ?: format.userAgent, format.audioContentLength, audioTmp) { p ->
-                patch(job.key) { it.copy(progress = 0.8f + p * 0.15f) }
+    private suspend fun downloadBoth(job: VideoDownloadJob, format: YtFormat, client: OkHttpClient, videoTmp: File, audioTmp: File) = coroutineScope {
+        val hasAudio = format.audioUrl != null
+        val vidTotal = (if (format.contentLength > 0) format.contentLength else clenFromUrl(format.videoUrl)).coerceAtLeast(1L)
+        val audTotal = if (hasAudio) (if (format.audioContentLength > 0) format.audioContentLength else clenFromUrl(format.audioUrl!!)).coerceAtLeast(1L) else 0L
+        val combinedTotal = (vidTotal + audTotal).coerceAtLeast(1L)
+
+        val vidBytes = AtomicLong(0L)
+        val audBytes = AtomicLong(0L)
+        val lastEmitTime = AtomicLong(System.currentTimeMillis())
+        val lastEmitBytes = AtomicLong(0L)
+
+        patch(job.key) { it.copy(totalBytes = combinedTotal) }
+
+        fun report() {
+            val now = System.currentTimeMillis()
+            val prevT = lastEmitTime.get()
+            if (now - prevT >= 200 && lastEmitTime.compareAndSet(prevT, now)) {
+                val curBytes = vidBytes.get() + audBytes.get()
+                val prevB = lastEmitBytes.getAndSet(curBytes)
+                val dtSec = ((now - prevT) / 1000.0).coerceAtLeast(0.1)
+                val speed = ((curBytes - prevB).coerceAtLeast(0L) / dtSec).toLong()
+                val p = (curBytes.toFloat() / combinedTotal).coerceIn(0f, 0.96f)
+                patch(job.key) { it.copy(progress = p, downloadedBytes = curBytes, totalBytes = combinedTotal, speedBytesPerSec = speed) }
             }
         }
+
+        val vidTask = async {
+            downloadFileParallel(job.key, "v", client, format.videoUrl, format.userAgent, format.contentLength, videoTmp) { bytes ->
+                vidBytes.set(bytes)
+                report()
+            }
+        }
+        val audTask = if (hasAudio) {
+            async {
+                downloadFileParallel(job.key, "a", client, format.audioUrl!!, format.audioUserAgent ?: format.userAgent, format.audioContentLength, audioTmp) { bytes ->
+                    audBytes.set(bytes)
+                    report()
+                }
+            }
+        } else null
+
+        vidTask.await()
+        audTask?.await()
+        patch(job.key) { it.copy(progress = 0.96f, downloadedBytes = combinedTotal, totalBytes = combinedTotal) }
+    }
+
+    /**
+     * Multi-connection parallel byte-range downloader (IDM-style) writing directly to RandomAccessFile.
+     * Tracks completed 2 MB chunks so Pause/Resume picks up right where it left off.
+     */
+    private suspend fun downloadFileParallel(
+        jobKey: String,
+        trackTag: String,
+        client: OkHttpClient,
+        url: String,
+        userAgent: String,
+        knownSize: Long,
+        dest: File,
+        onBytes: (Long) -> Unit,
+    ) {
+        val total = if (knownSize > 0) knownSize else clenFromUrl(url)
+        val isGooglevideo = url.contains("googlevideo.com")
+        val chunkSize = 2L * 1024 * 1024
+        val parallelWorkers = 6
+
+        if (!isGooglevideo || total <= chunkSize) {
+            downloadFileSingle(jobKey, client, url, userAgent, total, dest, onBytes)
+            return
+        }
+
+        val chunkKey = "$jobKey:$trackTag"
+        val doneSet = completedChunks.getOrPut(chunkKey) { Collections.newSetFromMap(ConcurrentHashMap()) }
+        if (!dest.exists() || dest.length() != total) {
+            doneSet.clear()
+            dest.delete()
+            RandomAccessFile(dest, "rw").use { it.setLength(total) }
+        }
+
+        val sep = if (url.contains("?")) "&" else "?"
+        val chunkCount = ((total + chunkSize - 1) / chunkSize).toInt()
+        val alreadyDoneBytes = doneSet.sumOf { idx ->
+            val s = idx * chunkSize
+            val e = minOf(total - 1, s + chunkSize - 1)
+            (e - s + 1)
+        }
+        val nextIdx = AtomicInteger(0)
+        val totalBytes = AtomicLong(alreadyDoneBytes)
+        val failed = AtomicInteger(0)
+        var firstErr: Throwable? = null
+        onBytes(alreadyDoneBytes)
+
+        try {
+            coroutineScope {
+                val workers = (0 until minOf(parallelWorkers, chunkCount)).map {
+                    async(Dispatchers.IO) {
+                        val buf = ByteArray(65536) // 64 KB buffer
+                        while (failed.get() == 0 && pausedFlags[jobKey] != true) {
+                            val idx = nextIdx.getAndIncrement()
+                            if (idx >= chunkCount) break
+                            if (doneSet.contains(idx)) continue
+                            val start = idx * chunkSize
+                            val end = minOf(total - 1, start + chunkSize - 1)
+                            val chunkUrl = if (url.contains("range=")) url else "${url}${sep}range=$start-$end"
+
+                            var ok = false
+                            var lastEx: Throwable? = null
+                            for (attempt in 0..1) {
+                                if (pausedFlags[jobKey] == true) throw CancellationException("Paused")
+                                try {
+                                    val req = Request.Builder()
+                                        .url(chunkUrl)
+                                        .header("User-Agent", userAgent)
+                                        .header("Origin", "https://www.youtube.com")
+                                        .header("Referer", "https://www.youtube.com/")
+                                        .build()
+                                    val call = client.newCall(req)
+                                    activeCalls[jobKey]?.add(call)
+                                    try {
+                                        call.execute().use { resp ->
+                                            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                                            val body = resp.body ?: error("Empty chunk")
+                                            var pos = start
+                                            var writtenThisAttempt = 0L
+                                            RandomAccessFile(dest, "rw").use { raf ->
+                                                raf.seek(start)
+                                                body.byteStream().use { input ->
+                                                    while (true) {
+                                                        if (pausedFlags[jobKey] == true) throw CancellationException("Paused")
+                                                        val n = input.read(buf)
+                                                        if (n <= 0) break
+                                                        raf.write(buf, 0, n)
+                                                        pos += n
+                                                        writtenThisAttempt += n
+                                                        onBytes(totalBytes.addAndGet(n.toLong()))
+                                                    }
+                                                }
+                                            }
+                                            if (pos - start < (end - start + 1)) {
+                                                totalBytes.addAndGet(-writtenThisAttempt)
+                                                error("Short chunk at $idx")
+                                            }
+                                        }
+                                    } finally {
+                                        activeCalls[jobKey]?.remove(call)
+                                    }
+                                    doneSet.add(idx)
+                                    ok = true
+                                    break
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (e: Throwable) {
+                                    lastEx = e
+                                }
+                            }
+                            if (!ok) {
+                                failed.set(1)
+                                if (firstErr == null) firstErr = lastEx
+                                break
+                            }
+                        }
+                    }
+                }
+                workers.awaitAll()
+            }
+            if (pausedFlags[jobKey] == true) throw CancellationException("Paused")
+            if (failed.get() != 0) throw (firstErr ?: error("Parallel download failed"))
+            if (!dest.exists() || dest.length() < 4096) error("Downloaded file is empty")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            if (pausedFlags[jobKey] == true) throw CancellationException("Paused")
+            doneSet.clear()
+            downloadFileSingle(jobKey, client, url, userAgent, total, dest, onBytes)
+        }
+    }
+
+    private fun downloadFileSingle(
+        jobKey: String,
+        client: OkHttpClient,
+        url: String,
+        userAgent: String,
+        knownSize: Long,
+        dest: File,
+        onBytes: (Long) -> Unit,
+    ) {
+        dest.delete()
+        val total = if (knownSize > 0) knownSize else clenFromUrl(url)
+        val finalUrl = if (total > 0 && url.contains("googlevideo.com") && !url.contains("range=")) {
+            val sep = if (url.contains("?")) "&" else "?"
+            "${url}${sep}range=0-${total - 1}"
+        } else {
+            url
+        }
+        val req = Request.Builder()
+            .url(finalUrl)
+            .header("User-Agent", userAgent)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .build()
+        val call = client.newCall(req)
+        activeCalls[jobKey]?.add(call)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val body = resp.body ?: error("Empty stream")
+                var readSum = 0L
+                val buf = ByteArray(65536)
+                FileOutputStream(dest).use { out ->
+                    body.byteStream().use { input ->
+                        while (true) {
+                            if (pausedFlags[jobKey] == true) throw CancellationException("Paused")
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            readSum += n
+                            onBytes(readSum)
+                        }
+                    }
+                }
+            }
+        } finally {
+            activeCalls[jobKey]?.remove(call)
+        }
+        if (!dest.exists() || dest.length() < 4096) error("Downloaded file is empty")
     }
 
     private fun fetchMirrorFormat(client: OkHttpClient, videoId: String, audioOnly: Boolean, targetHeight: Int): YtFormat? {
@@ -198,7 +511,6 @@ class VideoDownloadManager(
             "https://iv.melmac.space",
         ).shuffled()
 
-        // Try Invidious (?local=true) first, then Piped
         for (base in invidious) {
             try {
                 val req = Request.Builder().url("$base/api/v1/videos/$videoId?local=true").build()
@@ -225,16 +537,9 @@ class VideoDownloadManager(
 
                     if (audioOnly && bestAudioUrl != null) {
                         return YtFormat(
-                            itag = 140,
-                            qualityLabel = "Audio M4A",
-                            mimeType = "audio/mp4",
-                            videoUrl = bestAudioUrl,
-                            audioUrl = null,
-                            audioUserAgent = null,
-                            userAgent = "Mozilla/5.0",
-                            contentLength = 0L,
-                            isMuxed = true,
-                            isAudioOnly = true,
+                            itag = 140, qualityLabel = "Audio M4A", mimeType = "audio/mp4",
+                            videoUrl = bestAudioUrl, audioUrl = null, audioUserAgent = null,
+                            userAgent = "Mozilla/5.0", contentLength = 0L, isMuxed = true, isAudioOnly = true, clientName = "Invidious",
                         )
                     }
 
@@ -246,14 +551,9 @@ class VideoDownloadManager(
                             val label = f.optString("qualityLabel").ifBlank { "360p" }
                             return YtFormat(
                                 itag = f.optString("itag", "18").toIntOrNull() ?: 18,
-                                qualityLabel = label,
-                                mimeType = "video/mp4",
-                                videoUrl = full,
-                                audioUrl = null,
-                                audioUserAgent = null,
-                                userAgent = "Mozilla/5.0",
-                                contentLength = 0L,
-                                isMuxed = true,
+                                qualityLabel = label, mimeType = "video/mp4",
+                                videoUrl = full, audioUrl = null, audioUserAgent = null,
+                                userAgent = "Mozilla/5.0", contentLength = 0L, isMuxed = true, clientName = "Invidious",
                             )
                         }
                     }
@@ -282,16 +582,10 @@ class VideoDownloadManager(
                             val u = f.optString("url")
                             if (u.isNotBlank() && f.optString("mimeType").contains("mp4")) {
                                 return YtFormat(
-                                    itag = 140,
-                                    qualityLabel = "Audio M4A",
-                                    mimeType = "audio/mp4",
-                                    videoUrl = u,
-                                    audioUrl = null,
-                                    audioUserAgent = null,
-                                    userAgent = "Mozilla/5.0",
-                                    contentLength = f.optLong("contentLength", 0L),
-                                    isMuxed = true,
-                                    isAudioOnly = true,
+                                    itag = 140, qualityLabel = "Audio M4A", mimeType = "audio/mp4",
+                                    videoUrl = u, audioUrl = null, audioUserAgent = null,
+                                    userAgent = "Mozilla/5.0", contentLength = f.optLong("contentLength", 0L),
+                                    isMuxed = true, isAudioOnly = true, clientName = "Piped",
                                 )
                             }
                         }
@@ -303,15 +597,10 @@ class VideoDownloadManager(
                             if (u.isNotBlank() && !f.optBoolean("videoOnly", true)) {
                                 val label = f.optString("quality").ifBlank { "360p" }
                                 return YtFormat(
-                                    itag = 18,
-                                    qualityLabel = label,
-                                    mimeType = "video/mp4",
-                                    videoUrl = u,
-                                    audioUrl = null,
-                                    audioUserAgent = null,
-                                    userAgent = "Mozilla/5.0",
-                                    contentLength = f.optLong("contentLength", 0L),
-                                    isMuxed = true,
+                                    itag = 18, qualityLabel = label, mimeType = "video/mp4",
+                                    videoUrl = u, audioUrl = null, audioUserAgent = null,
+                                    userAgent = "Mozilla/5.0", contentLength = f.optLong("contentLength", 0L),
+                                    isMuxed = true, clientName = "Piped",
                                 )
                             }
                         }
@@ -320,49 +609,6 @@ class VideoDownloadManager(
             } catch (_: Throwable) {}
         }
         return null
-    }
-
-    private fun downloadFile(
-        client: OkHttpClient,
-        url: String,
-        userAgent: String,
-        knownSize: Long,
-        dest: File,
-        onProgress: (Float) -> Unit,
-    ) {
-        dest.delete()
-        val total = if (knownSize > 0) knownSize else clenFromUrl(url)
-        val finalUrl = if (total > 0 && url.contains("googlevideo.com") && !url.contains("range=")) {
-            val sep = if (url.contains("?")) "&" else "?"
-            "${url}${sep}range=0-${total - 1}"
-        } else {
-            url
-        }
-        val req = Request.Builder()
-            .url(finalUrl)
-            .header("User-Agent", userAgent)
-            .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com/")
-            .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            val body = resp.body ?: error("Empty stream")
-            val len = if (body.contentLength() > 0) body.contentLength() else total
-            var readSum = 0L
-            val buf = ByteArray(16384)
-            FileOutputStream(dest).use { out ->
-                body.byteStream().use { input ->
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        readSum += n
-                        if (len > 0) onProgress((readSum.toFloat() / len).coerceIn(0f, 1f))
-                    }
-                }
-            }
-        }
-        if (!dest.exists() || dest.length() < 4096) error("Downloaded file is empty")
     }
 
     private fun muxMp4(videoFile: File, audioFile: File, outFile: File) {
