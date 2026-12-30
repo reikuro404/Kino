@@ -12,15 +12,31 @@ android {
         applicationId = "com.reikuro.kino"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.1"
+        versionCode = 6
+        versionName = "1.2.2"
+    }
+
+    signingConfigs {
+        create("release") {
+            val sf = System.getenv("KINO_STORE_FILE")
+            if (!sf.isNullOrBlank()) {
+                storeFile = file(sf)
+                storePassword = System.getenv("KINO_STORE_PASSWORD")
+                keyAlias = System.getenv("KINO_KEY_ALIAS")
+                keyPassword = System.getenv("KINO_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (!System.getenv("KINO_STORE_FILE").isNullOrBlank()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
