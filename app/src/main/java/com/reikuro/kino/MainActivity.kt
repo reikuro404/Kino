@@ -63,6 +63,12 @@ class MainActivity : ComponentActivity() {
         if (granted) scanLibrary()
     }
 
+    private val intentSenderLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) {
+        scanLibrary()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Coil.setImageLoader(
@@ -117,7 +123,40 @@ class MainActivity : ComponentActivity() {
                         onRefresh = { scanLibrary() },
                         onPlayVideo = { v -> playUri(v.uri.toString(), v.title, emptyMap()) },
                         onPlayStream = { u, t, h -> playUri(u, t, h) },
-                        onUpdateSettings = { settingsStore.update(it) }
+                        onUpdateSettings = { settingsStore.update(it) },
+                        onRenameVideo = { video, newName ->
+                            lifecycleScope.launch {
+                                runCatching {
+                                    repo.renameVideo(video, newName)
+                                    scanLibrary()
+                                }.onFailure { e ->
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && e is android.app.RecoverableSecurityException) {
+                                        val req = androidx.activity.result.IntentSenderRequest.Builder(e.userAction.actionIntent.intentSender).build()
+                                        intentSenderLauncher.launch(req)
+                                    }
+                                }
+                            }
+                        },
+                        onDeleteVideos = { list ->
+                            lifecycleScope.launch {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    val pi = android.provider.MediaStore.createDeleteRequest(contentResolver, list.map { it.uri })
+                                    val req = androidx.activity.result.IntentSenderRequest.Builder(pi.intentSender).build()
+                                    intentSenderLauncher.launch(req)
+                                } else {
+                                    runCatching {
+                                        repo.deleteVideosDirect(list)
+                                        scanLibrary()
+                                    }.onFailure { e ->
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && e is android.app.RecoverableSecurityException) {
+                                            val req = androidx.activity.result.IntentSenderRequest.Builder(e.userAction.actionIntent.intentSender).build()
+                                            intentSenderLauncher.launch(req)
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        getSavedPos = { uri -> repo.getSavedPosition(uri) },
                     )
                 }
             }

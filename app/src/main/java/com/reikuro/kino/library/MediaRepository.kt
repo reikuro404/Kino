@@ -41,6 +41,28 @@ class MediaRepository(private val context: Context) {
         progressPrefs.edit().putLong("pos:$uri", value).apply()
     }
 
+    suspend fun renameVideo(video: VideoItem, newTitle: String): Boolean = withContext(Dispatchers.IO) {
+        val clean = newTitle.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "").trim()
+        if (clean.isBlank()) return@withContext false
+        val ext = video.displayName.substringAfterLast('.', "mp4")
+        val newDisplay = if (clean.endsWith(".$ext", ignoreCase = true)) clean else "$clean.$ext"
+        val values = android.content.ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, newDisplay)
+            put(MediaStore.Video.Media.TITLE, clean.substringBeforeLast('.'))
+        }
+        context.contentResolver.update(video.uri, values, null, null) > 0
+    }
+
+    suspend fun deleteVideosDirect(videos: List<VideoItem>): Int = withContext(Dispatchers.IO) {
+        var count = 0
+        for (v in videos) {
+            runCatching {
+                if (context.contentResolver.delete(v.uri, null, null) > 0) count++
+            }
+        }
+        count
+    }
+
     suspend fun scanVideos(): List<VideoItem> = withContext(Dispatchers.IO) {
         val list = mutableListOf<VideoItem>()
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

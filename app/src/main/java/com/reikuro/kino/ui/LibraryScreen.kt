@@ -1,11 +1,14 @@
 package com.reikuro.kino.ui
 
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -37,7 +40,7 @@ import java.util.Locale
 
 enum class SortBy { DATE, NAME, SIZE, DURATION }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     videos: List<VideoItem>,
@@ -52,8 +55,11 @@ fun LibraryScreen(
     onPlayVideo: (VideoItem) -> Unit,
     onPlayStream: (uri: String, title: String, headers: Map<String, String>) -> Unit,
     onUpdateSettings: ((KinoSettings) -> KinoSettings) -> Unit,
+    onRenameVideo: (VideoItem, String) -> Unit,
+    onDeleteVideos: (List<VideoItem>) -> Unit,
+    getSavedPos: (String) -> Long,
 ) {
-    var tab by remember { mutableIntStateOf(0) } // 0 = Folders, 1 = All Videos, 2 = Download
+    var tab by remember { mutableIntStateOf(0) } // 0 = Folders, 1 = All Videos, 2 = Search, 3 = Queue
     var selectedFolder by remember { mutableStateOf<VideoFolder?>(null) }
     var search by remember { mutableStateOf("") }
     var sortBy by remember { mutableStateOf(SortBy.DATE) }
@@ -63,8 +69,16 @@ fun LibraryScreen(
     var showTermsViewer by remember { mutableStateOf(false) }
     var manualTutorialStep by remember { mutableStateOf<Int?>(null) }
 
-    BackHandler(enabled = selectedFolder != null) {
-        selectedFolder = null
+    var menuVideo by remember { mutableStateOf<VideoItem?>(null) }
+    var renameTarget by remember { mutableStateOf<VideoItem?>(null) }
+    var infoTarget by remember { mutableStateOf<VideoItem?>(null) }
+    var deleteConfirmList by remember { mutableStateOf<List<VideoItem>?>(null) }
+    var selectedVideoIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    val context = LocalContext.current
+
+    BackHandler(enabled = selectedFolder != null || selectedVideoIds.isNotEmpty()) {
+        if (selectedVideoIds.isNotEmpty()) selectedVideoIds = emptySet()
+        else selectedFolder = null
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -247,9 +261,66 @@ fun LibraryScreen(
                     }
                 }
             } else {
-                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
-                    items(filteredVideos, key = { it.id }) { v ->
-                        VideoRow(video = v, onClick = { onPlayVideo(v) })
+                Box(Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(top = 8.dp, bottom = if (selectedVideoIds.isNotEmpty()) 80.dp else 16.dp)
+                    ) {
+                        items(filteredVideos, key = { it.id }) { v ->
+                            val isSel = selectedVideoIds.contains(v.id)
+                            VideoRow(
+                                video = v,
+                                savedPosMs = getSavedPos(v.uri.toString()),
+                                isSelected = isSel,
+                                selectMode = selectedVideoIds.isNotEmpty(),
+                                onClick = {
+                                    if (selectedVideoIds.isNotEmpty()) {
+                                        selectedVideoIds = if (isSel) selectedVideoIds - v.id else selectedVideoIds + v.id
+                                    } else {
+                                        onPlayVideo(v)
+                                    }
+                                },
+                                onLongClick = {
+                                    selectedVideoIds = if (isSel) selectedVideoIds - v.id else selectedVideoIds + v.id
+                                },
+                                onMoreClick = { menuVideo = v }
+                            )
+                        }
+                    }
+
+                    if (selectedVideoIds.isNotEmpty()) {
+                        val chosen = filteredVideos.filter { selectedVideoIds.contains(it.id) }
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFF181822))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("${chosen.size} selected", color = Color.White, fontWeight = FontWeight.Bold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                IconButton(onClick = {
+                                    selectedVideoIds = if (selectedVideoIds.size == filteredVideos.size) emptySet()
+                                    else filteredVideos.map { it.id }.toSet()
+                                }) { Icon(Icons.Default.SelectAll, "Select All", tint = Color(0xFF22D3EE)) }
+                                IconButton(onClick = {
+                                    val uris = ArrayList(chosen.map { it.uri })
+                                    val share = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                        type = "video/*"
+                                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(share, "Share videos"))
+                                }) { Icon(Icons.Default.Share, "Share", tint = Color.White) }
+                                IconButton(onClick = { deleteConfirmList = chosen }) {
+                                    Icon(Icons.Default.Delete, "Delete", tint = Color(0xFFEF4444))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -264,6 +335,111 @@ fun LibraryScreen(
                 showStreamDialog = false
                 onPlayStream(url, title, headers)
             }
+        )
+    }
+
+    if (menuVideo != null) {
+        val v = menuVideo!!
+        AlertDialog(
+            onDismissRequest = { menuVideo = null },
+            containerColor = Color(0xFF181822),
+            title = { Text(v.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { menuVideo = null; renameTarget = v }) {
+                        Icon(Icons.Default.Edit, null, tint = Color(0xFF22D3EE)); Spacer(Modifier.width(10.dp))
+                        Text("Rename", color = Color.White)
+                    }
+                    TextButton(onClick = {
+                        menuVideo = null
+                        val share = Intent(Intent.ACTION_SEND).apply {
+                            type = "video/*"
+                            putExtra(Intent.EXTRA_STREAM, v.uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(share, "Share video"))
+                    }) {
+                        Icon(Icons.Default.Share, null, tint = Color(0xFF22D3EE)); Spacer(Modifier.width(10.dp))
+                        Text("Share", color = Color.White)
+                    }
+                    TextButton(onClick = { menuVideo = null; infoTarget = v }) {
+                        Icon(Icons.Default.Info, null, tint = Color(0xFF22D3EE)); Spacer(Modifier.width(10.dp))
+                        Text("Properties / Info", color = Color.White)
+                    }
+                    TextButton(onClick = { menuVideo = null; deleteConfirmList = listOf(v) }) {
+                        Icon(Icons.Default.Delete, null, tint = Color(0xFFEF4444)); Spacer(Modifier.width(10.dp))
+                        Text("Delete", color = Color(0xFFEF4444))
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { menuVideo = null }) { Text("Close") } }
+        )
+    }
+
+    if (renameTarget != null) {
+        val v = renameTarget!!
+        var newName by remember(v.id) { mutableStateOf(v.title) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = Color(0xFF181822),
+            title = { Text("Rename Video", color = Color.White) },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("New title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(enabled = newName.isNotBlank(), onClick = {
+                    onRenameVideo(v, newName)
+                    renameTarget = null
+                }) { Text("Rename") }
+            },
+            dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (infoTarget != null) {
+        val v = infoTarget!!
+        AlertDialog(
+            onDismissRequest = { infoTarget = null },
+            containerColor = Color(0xFF181822),
+            title = { Text("Video Properties", color = Color.White) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("File: ${v.displayName}", color = Color.White, fontSize = 13.sp)
+                    Text("Folder: ${v.folderPath}", color = Color(0xFFA1A1AA), fontSize = 12.sp)
+                    Text("Resolution: ${if (v.width > 0) "${v.width} × ${v.height}" else "Unknown"}", color = Color(0xFFA1A1AA), fontSize = 12.sp)
+                    Text("Size: ${formatBytes(v.sizeBytes)}", color = Color(0xFFA1A1AA), fontSize = 12.sp)
+                    Text("Duration: ${formatMs(v.durationMs)}", color = Color(0xFFA1A1AA), fontSize = 12.sp)
+                    Text("Type: ${v.mimeType}", color = Color(0xFFA1A1AA), fontSize = 12.sp)
+                }
+            },
+            confirmButton = { TextButton(onClick = { infoTarget = null }) { Text("Close") } }
+        )
+    }
+
+    if (deleteConfirmList != null) {
+        val list = deleteConfirmList!!
+        AlertDialog(
+            onDismissRequest = { deleteConfirmList = null },
+            containerColor = Color(0xFF181822),
+            title = { Text("Delete ${list.size} ${if (list.size == 1) "video" else "videos"}?", color = Color.White) },
+            text = { Text("This will permanently remove the selected file(s) from your device.", color = Color(0xFFA1A1AA)) },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
+                    onClick = {
+                        onDeleteVideos(list)
+                        deleteConfirmList = null
+                        selectedVideoIds = emptySet()
+                    }
+                ) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleteConfirmList = null }) { Text("Cancel") } }
         )
     }
 
@@ -301,16 +477,33 @@ fun LibraryScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun VideoRow(video: VideoItem, onClick: () -> Unit) {
+private fun VideoRow(
+    video: VideoItem,
+    savedPosMs: Long,
+    isSelected: Boolean,
+    selectMode: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onMoreClick: () -> Unit,
+) {
     val context = LocalContext.current
+    val watchFrac = if (video.durationMs > 0 && savedPosMs > 1000) {
+        (savedPosMs.toFloat() / video.durationMs).coerceIn(0f, 1f)
+    } else 0f
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .background(if (isSelected) Color(0x2222D3EE) else Color.Transparent)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (selectMode) {
+            Checkbox(checked = isSelected, onCheckedChange = { onClick() })
+        }
         Box(
             modifier = Modifier
                 .width(118.dp)
@@ -346,6 +539,15 @@ private fun VideoRow(video: VideoItem, onClick: () -> Unit) {
                     .background(Color(0xCC000000), RoundedCornerShape(4.dp))
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             )
+            if (watchFrac > 0f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth(watchFrac)
+                        .height(3.dp)
+                        .background(Color(0xFF22D3EE))
+                )
+            }
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -356,6 +558,11 @@ private fun VideoRow(video: VideoItem, onClick: () -> Unit) {
                 color = Color(0xFFA1A1AA),
                 fontSize = 12.sp
             )
+        }
+        if (!selectMode) {
+            IconButton(onClick = onMoreClick) {
+                Icon(Icons.Default.MoreVert, "More", tint = Color(0xFFA1A1AA))
+            }
         }
     }
 }
