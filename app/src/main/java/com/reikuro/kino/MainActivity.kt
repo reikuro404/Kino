@@ -9,6 +9,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import coil.Coil
+import coil.ImageLoader
+import coil.decode.VideoFrameDecoder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -62,6 +65,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Coil.setImageLoader(
+            ImageLoader.Builder(this)
+                .components { add(VideoFrameDecoder.Factory()) }
+                .crossfade(false)
+                .build()
+        )
         enableEdgeToEdge()
         settingsStore = SettingsStore(this)
         repo = MediaRepository(this)
@@ -183,8 +192,16 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         saveCurrentProgress()
-        val keepPlaying = bgPlayActive || settingsStore.state.value.backgroundPlay || isInPip
+        val keepPlaying = bgPlayActive || isInPip
         if (!keepPlaying) {
+            player?.pause()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        saveCurrentProgress()
+        if (!bgPlayActive && !isInPip) {
             player?.pause()
         }
     }

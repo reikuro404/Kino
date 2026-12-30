@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.Uri
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -93,6 +94,15 @@ fun PlayerScreen(
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showSubSearch by remember { mutableStateOf(false) }
     var tracks by remember { mutableStateOf(player.currentTracks) }
+
+    // Intercept Android system Back gesture/button so it closes and stops playback cleanly
+    BackHandler {
+        if (locked) {
+            locked = false
+        } else {
+            onBack()
+        }
+    }
 
     // Allow sensor rotation while in player, restore when leaving
     DisposableEffect(Unit) {

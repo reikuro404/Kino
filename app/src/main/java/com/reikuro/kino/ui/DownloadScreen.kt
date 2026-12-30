@@ -1,5 +1,6 @@
 package com.reikuro.kino.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -59,6 +60,11 @@ fun DownloadScreen(
     val jobs by downloadManager.jobs.collectAsState()
 
     val displayedList = if (activeHeader != null) channelVideos else results
+
+    BackHandler(enabled = activeHeader != null || selectedIds.isNotEmpty()) {
+        if (selectedIds.isNotEmpty()) selectedIds = emptySet()
+        else activeHeader = null
+    }
 
     // Live debounced YouTube search + Playlist / Video URL detection
     LaunchedEffect(query) {

@@ -1,6 +1,7 @@
 package com.reikuro.kino.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -24,6 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.decode.VideoFrameDecoder
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
 import com.reikuro.kino.data.KinoSettings
@@ -60,6 +62,10 @@ fun LibraryScreen(
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showTermsViewer by remember { mutableStateOf(false) }
     var manualTutorialStep by remember { mutableStateOf<Int?>(null) }
+
+    BackHandler(enabled = selectedFolder != null) {
+        selectedFolder = null
+    }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -312,9 +318,16 @@ private fun VideoRow(video: VideoItem, onClick: () -> Unit) {
                 .clip(RoundedCornerShape(10.dp))
                 .background(Color(0xFF181820))
         ) {
+            Icon(
+                Icons.Default.Movie,
+                contentDescription = null,
+                tint = Color(0xFF3F3F46),
+                modifier = Modifier.align(Alignment.Center).size(26.dp)
+            )
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(video.uri)
+                    .decoderFactory(VideoFrameDecoder.Factory())
                     .videoFrameMillis(1500)
                     .crossfade(false)
                     .build(),
