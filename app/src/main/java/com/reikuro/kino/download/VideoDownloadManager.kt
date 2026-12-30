@@ -198,6 +198,7 @@ class VideoDownloadManager(
             "https://iv.melmac.space",
         ).shuffled()
 
+        // Try Invidious (?local=true) first, then Piped
         for (base in invidious) {
             try {
                 val req = Request.Builder().url("$base/api/v1/videos/$videoId?local=true").build()
@@ -237,7 +238,6 @@ class VideoDownloadManager(
                         )
                     }
 
-                    // Prefer proxied muxed streams first
                     for (i in 0 until muxed.length()) {
                         val f = muxed.optJSONObject(i) ?: continue
                         val u = f.optString("url")
@@ -260,6 +260,65 @@ class VideoDownloadManager(
                 }
             } catch (_: Throwable) {}
         }
+
+        val piped = listOf(
+            "https://pipedapi.kavin.rocks",
+            "https://api.piped.private.coffee",
+            "https://pipedapi.ducks.party",
+            "https://pipedapi.adminforge.de",
+            "https://pipedapi.owo.si",
+        ).shuffled()
+
+        for (base in piped) {
+            try {
+                val req = Request.Builder().url("$base/streams/$videoId").build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val root = org.json.JSONObject(resp.body?.string() ?: "{}")
+                    if (audioOnly) {
+                        val auds = root.optJSONArray("audioStreams") ?: org.json.JSONArray()
+                        for (i in 0 until auds.length()) {
+                            val f = auds.optJSONObject(i) ?: continue
+                            val u = f.optString("url")
+                            if (u.isNotBlank() && f.optString("mimeType").contains("mp4")) {
+                                return YtFormat(
+                                    itag = 140,
+                                    qualityLabel = "Audio M4A",
+                                    mimeType = "audio/mp4",
+                                    videoUrl = u,
+                                    audioUrl = null,
+                                    audioUserAgent = null,
+                                    userAgent = "Mozilla/5.0",
+                                    contentLength = f.optLong("contentLength", 0L),
+                                    isMuxed = true,
+                                    isAudioOnly = true,
+                                )
+                            }
+                        }
+                    } else {
+                        val vids = root.optJSONArray("videoStreams") ?: org.json.JSONArray()
+                        for (i in 0 until vids.length()) {
+                            val f = vids.optJSONObject(i) ?: continue
+                            val u = f.optString("url")
+                            if (u.isNotBlank() && !f.optBoolean("videoOnly", true)) {
+                                val label = f.optString("quality").ifBlank { "360p" }
+                                return YtFormat(
+                                    itag = 18,
+                                    qualityLabel = label,
+                                    mimeType = "video/mp4",
+                                    videoUrl = u,
+                                    audioUrl = null,
+                                    audioUserAgent = null,
+                                    userAgent = "Mozilla/5.0",
+                                    contentLength = f.optLong("contentLength", 0L),
+                                    isMuxed = true,
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
         return null
     }
 
@@ -272,46 +331,33 @@ class VideoDownloadManager(
         onProgress: (Float) -> Unit,
     ) {
         dest.delete()
-        val chunkSize = 2L * 1024 * 1024
         val total = if (knownSize > 0) knownSize else clenFromUrl(url)
-        // Always fetch googlevideo URLs with &range=a-b (plain whole-file GET returns HTTP 403)
-        if (total > 0) {
+        val finalUrl = if (total > 0 && url.contains("googlevideo.com") && !url.contains("range=")) {
             val sep = if (url.contains("?")) "&" else "?"
-            var offset = 0L
-            FileOutputStream(dest).use { out ->
-                while (offset < total) {
-                    val end = minOf(total - 1, offset + chunkSize - 1)
-                    val req = Request.Builder()
-                        .url("${url}${sep}range=$offset-$end")
-                        .header("User-Agent", userAgent)
-                        .build()
-                    client.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                        resp.body?.byteStream()?.use { input ->
-                            input.copyTo(out)
-                        } ?: error("Empty stream")
-                    }
-                    offset = end + 1
-                    onProgress((offset.toFloat() / total).coerceIn(0f, 1f))
-                }
-            }
+            "${url}${sep}range=0-${total - 1}"
         } else {
-            val req = Request.Builder().url(url).header("User-Agent", userAgent).build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val body = resp.body ?: error("Empty stream")
-                val len = body.contentLength()
-                var readSum = 0L
-                val buf = ByteArray(16384)
-                FileOutputStream(dest).use { out ->
-                    body.byteStream().use { input ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            readSum += n
-                            if (len > 0) onProgress((readSum.toFloat() / len).coerceIn(0f, 1f))
-                        }
+            url
+        }
+        val req = Request.Builder()
+            .url(finalUrl)
+            .header("User-Agent", userAgent)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val body = resp.body ?: error("Empty stream")
+            val len = if (body.contentLength() > 0) body.contentLength() else total
+            var readSum = 0L
+            val buf = ByteArray(16384)
+            FileOutputStream(dest).use { out ->
+                body.byteStream().use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        readSum += n
+                        if (len > 0) onProgress((readSum.toFloat() / len).coerceIn(0f, 1f))
                     }
                 }
             }
