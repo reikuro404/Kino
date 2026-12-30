@@ -14,6 +14,8 @@ data class KinoSettings(
     val resumePlayback: Boolean = true,
     val backgroundPlay: Boolean = true,
     val preferSoftwareDecoder: Boolean = false,
+    val termsAccepted: Boolean = false,
+    val tutorialDone: Boolean = false,
 )
 
 class SettingsStore(context: Context) {
@@ -30,6 +32,8 @@ class SettingsStore(context: Context) {
         resumePlayback = prefs.getBoolean("resumePlayback", true),
         backgroundPlay = prefs.getBoolean("backgroundPlay", true),
         preferSoftwareDecoder = prefs.getBoolean("preferSoftwareDecoder", false),
+        termsAccepted = prefs.getBoolean("termsAccepted", false),
+        tutorialDone = prefs.getBoolean("tutorialDone", false),
     )
 
     fun update(transform: (KinoSettings) -> KinoSettings) {
@@ -44,6 +48,8 @@ class SettingsStore(context: Context) {
             .putBoolean("resumePlayback", next.resumePlayback)
             .putBoolean("backgroundPlay", next.backgroundPlay)
             .putBoolean("preferSoftwareDecoder", next.preferSoftwareDecoder)
+            .putBoolean("termsAccepted", next.termsAccepted)
+            .putBoolean("tutorialDone", next.tutorialDone)
             .apply()
     }
 }

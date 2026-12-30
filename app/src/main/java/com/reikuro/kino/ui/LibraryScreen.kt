@@ -58,6 +58,8 @@ fun LibraryScreen(
     var showSortMenu by remember { mutableStateOf(false) }
     var showStreamDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showTermsViewer by remember { mutableStateOf(false) }
+    var manualTutorialStep by remember { mutableStateOf<Int?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -251,7 +253,31 @@ fun LibraryScreen(
             settings = settings,
             onDismiss = { showSettingsDialog = false },
             onUpdate = onUpdateSettings,
-            onRescan = { showSettingsDialog = false; onRefresh() }
+            onRescan = { showSettingsDialog = false; onRefresh() },
+            onReplayTutorial = { showSettingsDialog = false; manualTutorialStep = 0 },
+            onViewTerms = { showSettingsDialog = false; showTermsViewer = true },
+        )
+    }
+
+    if (!settings.termsAccepted || showTermsViewer) {
+        TermsDialog(
+            canDismiss = settings.termsAccepted,
+            onAccept = {
+                onUpdateSettings { it.copy(termsAccepted = true) }
+                if (!settings.tutorialDone) manualTutorialStep = 0
+            },
+            onDismiss = { showTermsViewer = false },
+        )
+    } else if (!settings.tutorialDone || manualTutorialStep != null) {
+        val step = manualTutorialStep ?: 0
+        TutorialOverlay(
+            step = step,
+            onStepChange = { manualTutorialStep = it },
+            onFinish = {
+                manualTutorialStep = null
+                onUpdateSettings { it.copy(tutorialDone = true) }
+            },
+            onSwitchTab = { targetTab -> selectedFolder = null; tab = targetTab }
         )
     }
 }
@@ -375,6 +401,8 @@ private fun SettingsDialog(
     onDismiss: () -> Unit,
     onUpdate: ((KinoSettings) -> KinoSettings) -> Unit,
     onRescan: () -> Unit,
+    onReplayTutorial: () -> Unit,
+    onViewTerms: () -> Unit,
 ) {
     var host by remember(settings.torHost) { mutableStateOf(settings.torHost) }
     var port by remember(settings.torPort) { mutableStateOf(settings.torPort.toString()) }
@@ -422,6 +450,10 @@ private fun SettingsDialog(
                     Switch(checked = settings.backgroundPlay, onCheckedChange = { v -> onUpdate { it.copy(backgroundPlay = v) } })
                 }
                 TextButton(onClick = onRescan) { Text("Rescan Video Library") }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = onReplayTutorial) { Text("Replay Tutorial") }
+                    TextButton(onClick = onViewTerms) { Text("Terms & Privacy") }
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
