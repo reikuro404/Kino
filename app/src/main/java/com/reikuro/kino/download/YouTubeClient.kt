@@ -43,32 +43,44 @@ object YouTubeClient {
     private data class ClientProfile(
         val name: String,
         val version: String,
+        val clientIdHeader: String,
         val userAgent: String,
         val extra: JSONObject = JSONObject(),
     )
 
-    // VISIONOS gives plain googlevideo URLs that download full files in byte ranges without PO tokens.
+    // Exact VISIONOS config from youtubei.js Constants.js — downloads full files in byte ranges without PO tokens.
     private val CLIENTS = listOf(
         ClientProfile(
             name = "VISIONOS",
-            version = "0.1",
+            version = "1.02",
+            clientIdHeader = "101",
             userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+            extra = JSONObject()
+                .put("deviceMake", "Apple")
+                .put("deviceModel", "RealityDevice17,1")
+                .put("osName", "visionOS")
+                .put("osVersion", "26.5.23O471")
+                .put("hl", "en")
+                .put("gl", "US"),
         ),
         ClientProfile(
             name = "ANDROID_VR",
             version = "1.65.10",
+            clientIdHeader = "28",
             userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             extra = JSONObject().put("androidSdkVersion", 32).put("deviceMake", "Oculus").put("deviceModel", "Quest 3"),
         ),
         ClientProfile(
             name = "IOS",
             version = "20.11.6",
+            clientIdHeader = "5",
             userAgent = "com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)",
             extra = JSONObject().put("deviceModel", "iPhone10,4"),
         ),
         ClientProfile(
             name = "ANDROID",
             version = "20.10.38",
+            clientIdHeader = "3",
             userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
             extra = JSONObject().put("androidSdkVersion", 34),
         ),
@@ -95,10 +107,32 @@ object YouTubeClient {
     }
 
     suspend fun getChannelVideos(channelId: String, channelNameHint: String = ""): Pair<String, List<YtVideo>> = withContext(Dispatchers.IO) {
+        if (channelId.isNotBlank()) {
+            // Try Videos tab first, then Home tab if empty
+            for (params in listOf("EgZ2aWRlb3PyBgQKAjoA", null)) {
+                val res = runCatching { fetchChannelBrowse(channelId, params, channelNameHint) }.getOrNull()
+                if (res != null && res.second.isNotEmpty()) return@withContext res
+            }
+        }
+        // Fallback: search by channel name so channel viewing always works
+        if (channelNameHint.isNotBlank()) {
+            val searched = runCatching { search(channelNameHint) }.getOrDefault(emptyList())
+            val filtered = if (channelId.isNotBlank()) {
+                searched.filter { it.channelId == channelId || it.channel.equals(channelNameHint, ignoreCase = true) }
+                    .ifEmpty { searched }
+            } else {
+                searched
+            }
+            if (filtered.isNotEmpty()) return@withContext channelNameHint to filtered
+        }
+        error("Could not load videos for ${channelNameHint.ifBlank { channelId }}")
+    }
+
+    private fun fetchChannelBrowse(channelId: String, params: String?, channelNameHint: String): Pair<String, List<YtVideo>> {
         val payload = JSONObject().apply {
             put("context", JSONObject().put("client", JSONObject().put("clientName", "WEB").put("clientVersion", "2.20250101.00.00")))
             put("browseId", channelId)
-            put("params", "EgZ2aWRlb3PyBgQKAjoA") // Videos tab
+            if (params != null) put("params", params)
         }
         val req = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
@@ -116,7 +150,7 @@ object YouTubeClient {
                 ?: channelNameHint.ifBlank { "Channel" }
             val out = mutableListOf<YtVideo>()
             collectVideos(root, out, fallbackChannel = title, fallbackChannelId = channelId)
-            title to out.distinctBy { it.id }.take(40)
+            return title to out.distinctBy { it.id }.take(40)
         }
     }
 
@@ -156,9 +190,21 @@ object YouTubeClient {
                     val id = renderer.optString("videoId")
                     if (id.isNotBlank()) {
                         val title = extractText(renderer.optJSONObject("title"))
-                        val ownerObj = renderer.optJSONObject("ownerText") ?: renderer.optJSONObject("shortBylineText")
+                        val ownerObj = renderer.optJSONObject("ownerText")
+                            ?: renderer.optJSONObject("longBylineText")
+                            ?: renderer.optJSONObject("shortBylineText")
                         val channel = extractText(ownerObj).ifBlank { fallbackChannel.ifBlank { "YouTube" } }
-                        val channelId = extractBrowseId(ownerObj).ifBlank { fallbackChannelId }
+                        val channelId = extractBrowseId(ownerObj)
+                            .ifBlank { extractBrowseId(renderer.optJSONObject("longBylineText")) }
+                            .ifBlank {
+                                renderer.optJSONObject("channelThumbnailSupportedRenderers")
+                                    ?.optJSONObject("channelThumbnailWithLinkRenderer")
+                                    ?.optJSONObject("navigationEndpoint")
+                                    ?.optJSONObject("browseEndpoint")
+                                    ?.optString("browseId")
+                                    ?: ""
+                            }
+                            .ifBlank { fallbackChannelId }
                         val dur = extractText(renderer.optJSONObject("lengthText"))
                         if (title.isNotBlank()) {
                             out += YtVideo(
@@ -167,6 +213,26 @@ object YouTubeClient {
                                 channel = channel,
                                 channelId = channelId,
                                 durationText = dur,
+                                thumbnail = "https://i.ytimg.com/vi/$id/hqdefault.jpg",
+                            )
+                        }
+                    }
+                } else if (node.has("lockupViewModel")) {
+                    val lv = node.optJSONObject("lockupViewModel")
+                    val id = lv?.optString("contentId") ?: ""
+                    val type = lv?.optString("contentType") ?: ""
+                    if (id.length == 11 && type.contains("VIDEO", ignoreCase = true)) {
+                        val title = lv?.optJSONObject("metadata")
+                            ?.optJSONObject("lockupMetadataViewModel")
+                            ?.optJSONObject("title")
+                            ?.optString("content") ?: ""
+                        if (title.isNotBlank()) {
+                            out += YtVideo(
+                                id = id,
+                                title = title,
+                                channel = fallbackChannel.ifBlank { "YouTube" },
+                                channelId = fallbackChannelId,
+                                durationText = "",
                                 thumbnail = "https://i.ytimg.com/vi/$id/hqdefault.jpg",
                             )
                         }
@@ -238,6 +304,8 @@ object YouTubeClient {
         val req = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("User-Agent", profile.userAgent)
+            .header("X-YouTube-Client-Name", profile.clientIdHeader)
+            .header("X-YouTube-Client-Version", profile.version)
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
 

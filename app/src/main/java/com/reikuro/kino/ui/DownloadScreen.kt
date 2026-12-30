@@ -306,7 +306,7 @@ fun DownloadScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
-                                        .clickable(enabled = item.channelId.isNotBlank()) {
+                                        .clickable(enabled = item.channelId.isNotBlank() || item.channel.isNotBlank()) {
                                             searching = true
                                             errorMsg = null
                                             appScope.launch {
@@ -324,15 +324,13 @@ fun DownloadScreen(
                                 ) {
                                     Text(
                                         item.channel,
-                                        color = if (item.channelId.isNotBlank()) Color(0xFF22D3EE) else Color(0xFFA1A1AA),
+                                        color = Color(0xFF22D3EE),
                                         fontSize = 12.sp,
-                                        fontWeight = if (item.channelId.isNotBlank()) FontWeight.SemiBold else FontWeight.Normal,
+                                        fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (item.channelId.isNotBlank()) {
-                                        Icon(Icons.Default.ChevronRight, null, tint = Color(0xFF22D3EE), modifier = Modifier.size(14.dp))
-                                    }
+                                    Icon(Icons.Default.ChevronRight, null, tint = Color(0xFF22D3EE), modifier = Modifier.size(14.dp))
                                 }
                             }
                             IconButton(onClick = { qualityTarget = item }) {
